@@ -20,7 +20,7 @@ try {
             new firebase.appCheck.ReCaptchaV3Provider('6LdyqYMsAAAAAPjGQD-PSjuIjarpCBXO-E-sw9sW'),
             true
         );
-        console.log("ChatSEK v3.4.8 - App Check activado.");
+        console.log("ChatSEK v3.4.11 - App Check activado.");
     }
 } catch (e) {
     console.error("App Check error:", e.message);
@@ -28,7 +28,8 @@ try {
 
 const db = firebase.firestore();
 const auth = firebase.auth();
-const storage = firebase.storage();
+// Storage ya no se usa (el plan gratuito Spark no lo permite): audios y fotos van en Firestore.
+const storage = (typeof firebase.storage === 'function') ? firebase.storage() : null;
 
 // ─── Security Helper: XSS Prevention ───────────────────────────────────────
 // Escapes HTML special characters before inserting user content into the DOM.
@@ -67,6 +68,11 @@ let jitsiApi = null;
 let processedCallIds = new Set(); // To avoid duplicate alerts
 let readMessageIds = new Set();   // IDs de mensajes ya leídos localmente
 let listenerStartTime = Date.now(); // Used to filter out old messages upon login
+
+// v3.4.9 - estado de las nuevas funciones
+let typingSeenAt = {};              // uid -> momento local en que vimos actividad de escritura
+let groupsListenerActive = false;   // evita re-suscribir grupos en cada cambio de presencia
+let lastRenderedChatUid = null;     // para no mover el scroll si lees mensajes antiguos
 
 // Voice Recording State (Removed duplicate variables)
 
@@ -152,17 +158,13 @@ function startRecording() {
             const mimeUsed = mediaRecorder.mimeType || mimeType || 'audio/webm';
             const blob = new Blob(audioChunks, { type: mimeUsed });
 
-            // Audio guardado como base64 en Firestore (sin Firebase Storage).
-            if (blob.size > 650 * 1024) {
+            if (blob.size > 500 * 1024) {
                 alert("⚠️ Audio demasiado largo. Máximo 30 segundos.");
                 return;
             }
-            const reader = new FileReader();
-            reader.onloadend = () => {
-                sendMessage(reader.result, 'audio').catch(err => console.error(err));
-            };
-            reader.onerror = () => alert("Error al procesar la nota de voz.");
-            reader.readAsDataURL(blob);
+
+            // Se guarda en Firestore (colección "audios") y el mensaje solo lleva su id
+            sendAudioNote(blob);
         };
 
         mediaRecorder.start(250); // chunk cada 250ms — más fiable
@@ -399,151 +401,15 @@ function checkBanStatus(data) {
 function showBanScreen(title, message) {
     isUserBanned = true;
     document.body.innerHTML = `
-        <div style="background: #ddeeff; min-height: 100vh; display: flex; align-items: center; justify-content: center; font-family: 'Inter', sans-serif; padding: 20px;">
-            <div style="max-width: 500px; width: 100%; background: #fff; padding: 40px; border-radius: 20px; border: 2px solid #f43f5e; box-shadow: 0 8px 30px rgba(244,63,94,0.15); text-align: center;">
-                <i class="fas fa-gavel" style="font-size: 60px; color: #f43f5e; margin-bottom: 20px; display:block;"></i>
-                <h1 style="font-size: 28px; margin-bottom: 15px; color: #1a2a3a;">${title}</h1>
-                <p style="color: #5a7a9a; font-size: 16px; line-height: 1.6; margin-bottom: 30px;">${message}</p>
-
-                <div style="display:flex; flex-direction:column; gap:12px;">
-                    <button id="btn-contact-admin" style="width:100%; padding:14px; background:#42A5F5; color:white; border:none; border-radius:12px; font-size:16px; font-weight:600; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:8px;">
-                        <i class="fas fa-comment-dots"></i> Contactar con un SuperAdmin
-                    </button>
-                    <button onclick="auth.signOut().then(()=>location.reload())" style="width:100%; padding:14px; background:#f0f4f8; color:#5a7a9a; border:1px solid #b3d9ff; border-radius:12px; font-size:15px; font-weight:600; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:8px;">
-                        <i class="fas fa-sign-in-alt"></i> Volver al inicio de sesión
-                    </button>
-                </div>
-
-                <!-- Mini chat con SuperAdmin -->
-                <div id="ban-chat-box" style="display:none; margin-top:24px; border:1px solid #b3d9ff; border-radius:14px; overflow:hidden; background:#f5faff;">
-                    <div style="background:#42A5F5; color:white; padding:10px 16px; font-weight:600; font-size:14px; display:flex; align-items:center; gap:8px;">
-                        <i class="fas fa-headset"></i> Mensaje a los SuperAdmins
-                    </div>
-                    <div id="ban-chat-messages" style="min-height:80px; max-height:200px; overflow-y:auto; padding:12px; display:flex; flex-direction:column; gap:8px;">
-                        <div style="background:#e3f2fd; border-radius:10px; padding:10px 14px; font-size:13px; color:#1a2a3a; text-align:left;">
-                            <strong>ℹ️ Sistema:</strong> Escribe tu mensaje. Los SuperAdmins lo recibirán y podrán responderte cuando estén disponibles.
-                        </div>
-                    </div>
-                    <div style="display:flex; gap:8px; padding:10px; border-top:1px solid #b3d9ff; background:#fff;">
-                        <input id="ban-chat-input" type="text" placeholder="Escribe tu mensaje..." maxlength="300"
-                            style="flex:1; padding:10px 14px; border:1px solid #b3d9ff; border-radius:20px; outline:none; font-size:14px; background:#f5faff; color:#1a2a3a;" />
-                        <button id="ban-chat-send" style="padding:10px 18px; background:#42A5F5; color:white; border:none; border-radius:20px; font-weight:600; cursor:pointer; font-size:14px;">
-                            <i class="fas fa-paper-plane"></i>
-                        </button>
-                    </div>
-                </div>
+        <div style="background: #0f172a; height: 100vh; display: flex; align-items: center; justify-content: center; color: white; font-family: 'Inter', sans-serif; text-align: center; padding: 20px;">
+            <div style="max-width: 500px; background: #1e293b; padding: 40px; border-radius: 20px; border: 2px solid #f43f5e; box-shadow: 0 0 50px rgba(244, 63, 94, 0.2);">
+                <i class="fas fa-gavel" style="font-size: 60px; color: #f43f5e; margin-bottom: 20px;"></i>
+                <h1 style="font-size: 32px; margin-bottom: 20px;">${title}</h1>
+                <p style="color: #94a3b8; font-size: 18px; line-height: 1.6; margin-bottom: 30px;">${message}</p>
+                <button onclick="location.reload()" class="btn-login" style="width: 100%;">Reintentar conexión</button>
             </div>
         </div>
     `;
-
-    // Toggle mini chat
-    document.getElementById('btn-contact-admin').addEventListener('click', () => {
-        const box = document.getElementById('ban-chat-box');
-        box.style.display = box.style.display === 'none' ? 'block' : 'none';
-        if (box.style.display === 'block') {
-            document.getElementById('ban-chat-input').focus();
-            loadBanChatMessages();
-        }
-    });
-
-    // Send message
-    document.getElementById('ban-chat-send').addEventListener('click', sendBanChatMessage);
-    document.getElementById('ban-chat-input').addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') sendBanChatMessage();
-    });
-
-    async function sendBanChatMessage() {
-        const input = document.getElementById('ban-chat-input');
-        const text = input.value.trim();
-        if (!text) return;
-        input.value = '';
-        input.disabled = true;
-
-        try {
-            const currentUser = auth.currentUser;
-            if (!currentUser) return;
-            const userDoc = await db.collection('users').doc(currentUser.uid).get();
-            const userData = userDoc.exists ? userDoc.data() : {};
-
-            // Buscar TODOS los super_admin activos y enviarles el mensaje individualmente
-            // Así el listener normal de mensajes lo recibe cada superadmin automáticamente,
-            // incluidos los que se añadan en el futuro.
-            const superAdminsSnap = await db.collection('users')
-                .where('role', '==', 'super_admin')
-                .get();
-
-            if (superAdminsSnap.empty) {
-                throw new Error('No hay SuperAdmins disponibles en este momento.');
-            }
-
-            const time = new Date().toLocaleTimeString('es-ES', {hour:'2-digit', minute:'2-digit'});
-            const batch = db.batch();
-
-            superAdminsSnap.docs.forEach(adminDoc => {
-                const ref = db.collection('messages').doc();
-                batch.set(ref, {
-                    text: text,
-                    senderId: currentUser.uid,
-                    senderName: userData.name || currentUser.email,
-                    receiverId: adminDoc.id,       // UID real del superadmin → llega a su listener
-                    type: 'text',                  // tipo normal para que se muestre como mensaje normal
-                    isBanAppeal: true,             // marca para que el superadmin sepa el contexto
-                    audioOnly: false,
-                    time: time,
-                    timestamp: firebase.firestore.FieldValue.serverTimestamp()
-                });
-            });
-
-            await batch.commit();
-
-            // Mostrar mensaje optimista en el mini chat
-            const msgs = document.getElementById('ban-chat-messages');
-            if (msgs) {
-                const div = document.createElement('div');
-                div.style.cssText = 'background:#42A5F5; color:white; border-radius:10px 10px 0 10px; padding:10px 14px; font-size:13px; align-self:flex-end; max-width:85%; text-align:left;';
-                div.textContent = text;
-                msgs.appendChild(div);
-                msgs.scrollTop = msgs.scrollHeight;
-            }
-        } catch(err) {
-            console.error('Error enviando mensaje:', err);
-            const msgs = document.getElementById('ban-chat-messages');
-            if (msgs) {
-                const div = document.createElement('div');
-                div.style.cssText = 'background:#fee2e2; color:#b91c1c; border-radius:10px; padding:10px 14px; font-size:13px;';
-                div.textContent = 'Error al enviar: ' + (err.message || 'Inténtalo de nuevo.');
-                msgs.appendChild(div);
-            }
-        } finally {
-            const inp = document.getElementById('ban-chat-input');
-            if (inp) inp.disabled = false;
-        }
-    }
-
-    async function loadBanChatMessages() {
-        try {
-            const currentUser = auth.currentUser;
-            if (!currentUser) return;
-            // Load previous appeals from this user
-            // Load previous appeal messages sent by this user
-            const snap = await db.collection('messages')
-                .where('senderId', '==', currentUser.uid)
-                .where('isBanAppeal', '==', true)
-                .get();
-            if (snap.empty) return;
-            const msgs = document.getElementById('ban-chat-messages');
-            snap.docs
-                .sort((a,b) => (a.data().timestamp?.seconds||0) - (b.data().timestamp?.seconds||0))
-                .forEach(doc => {
-                    const d = doc.data();
-                    const div = document.createElement('div');
-                    div.style.cssText = 'background:#42A5F5; color:white; border-radius:10px 10px 0 10px; padding:10px 14px; font-size:13px; align-self:flex-end; max-width:85%; text-align:left;';
-                    div.textContent = d.text;
-                    msgs.appendChild(div);
-                });
-            msgs.scrollTop = msgs.scrollHeight;
-        } catch(e) { /* silent fail */ }
-    }
 }
 
 // --- Auth States ---
@@ -644,7 +510,6 @@ function stopIdleMonitoring() {
 }
 
 function resetIdleTimer() {
-    if (!idleModal) return;
     if (idleModal.classList.contains('active')) return; // Don't reset if modal is showing
 
     clearTimeout(idleTimeout);
@@ -691,10 +556,12 @@ btnIdleConfirm.addEventListener('click', () => {
 async function updateUserStatus(status) {
     if (!auth.currentUser) return;
     try {
-        await db.collection("users").doc(auth.currentUser.uid).update({
+        const payload = {
             status: status,
             lastSeen: firebase.firestore.FieldValue.serverTimestamp()
-        });
+        };
+        if (status === 'offline') { payload.typingTo = null; payload.typingAt = null; }
+        await db.collection("users").doc(auth.currentUser.uid).update(payload);
     } catch (e) {
         console.error("Error updating status:", e);
     }
@@ -728,6 +595,8 @@ function showLoginScreen() {
     if (unsubscribeMessages) unsubscribeMessages();
     if (unsubscribeUsers) unsubscribeUsers();
     if (unsubscribeGroups) unsubscribeGroups();
+    groupsListenerActive = false;
+    setPasswordVisible(false); // la contraseña vuelve a ocultarse al cerrar sesión
     chatScreen.classList.remove('active');
     loginScreen.classList.add('active');
 }
@@ -737,9 +606,25 @@ function getDisplayName(user) {
     return (user && user.alias && user.alias.trim()) ? user.alias.trim() : user.name;
 }
 
+// Foto de perfil personalizada (feature 4): si el usuario subió foto se usa esa,
+// si no, avatar generado con sus iniciales. Solo se aceptan URLs https.
+const AVATAR_DATA_RE = /^data:image\/jpeg;base64,[A-Za-z0-9+\/=]+$/;
+function isSafeAvatarUrl(u) {
+    return typeof u === 'string' &&
+        (u.startsWith('https://') || (u.length < 60000 && AVATAR_DATA_RE.test(u)));
+}
+
+function getAvatarUrl(user, bg = 'random', size = 100) {
+    if (user && isSafeAvatarUrl(user.photoURL)) {
+        return user.photoURL;
+    }
+    const name = user ? getDisplayName(user) : 'User';
+    return `https://ui-avatars.com/api/?name=${encodeURIComponent(name)}&background=${bg}&color=fff&size=${size}`;
+}
+
 function showChatScreen() {
     const displayName = getDisplayName(currentUserData);
-    myProfileImg.src = `https://ui-avatars.com/api/?name=${encodeURIComponent(displayName)}&background=00a884&color=fff&size=100`;
+    myProfileImg.src = getAvatarUrl(currentUserData, '00a884', 100);
     const roleClass = `role-${currentUserData.role}`;
     currentUserName.innerHTML = `${displayName} <span class="role-badge ${roleClass}">${currentUserData.role}</span>`;
 
@@ -747,138 +632,6 @@ function showChatScreen() {
 
     loginScreen.classList.remove('active');
     chatScreen.classList.add('active');
-
-    // --- Ban Appeals for SuperAdmins ---
-    if (currentUserData.role === 'super_admin') {
-        setupBanAppealsListener();
-    }
-}
-
-function setupBanAppealsListener() {
-    // Listen for ban appeal messages sent to this superadmin specifically
-    // (isBanAppeal messages now use receiverId = real superadmin uid)
-    db.collection('messages')
-        .where('receiverId', '==', currentUserData.uid)
-        .where('isBanAppeal', '==', true)
-        .onSnapshot(snapshot => {
-            snapshot.docChanges().forEach(change => {
-                if (change.type === 'added') {
-                    const data = change.doc.data();
-                    showBanAppealNotification(data);
-                }
-            });
-        }, err => console.warn('Ban appeals listener:', err));
-}
-
-function showBanAppealNotification(data) {
-    // Show browser notification to superadmin
-    if (Notification.permission === 'granted') {
-        new Notification('⚠️ Solicitud de desbloqueo', {
-            body: `${data.senderName}: ${data.text}`,
-            icon: '/favicon.ico'
-        });
-    }
-    // Also add a special contact entry in the sidebar for ban appeals
-    let appealContact = document.getElementById('ban-appeals-contact');
-    if (!appealContact) {
-        const contactList = document.querySelector('.contact-list');
-        if (!contactList) return;
-        appealContact = document.createElement('div');
-        appealContact.id = 'ban-appeals-contact';
-        appealContact.className = 'contact-item';
-        appealContact.style.cssText = 'border-left: 3px solid #f43f5e; background: #fff5f5;';
-        appealContact.innerHTML = `
-            <div class="contact-avatar" style="background:#f43f5e; color:white; display:flex; align-items:center; justify-content:center; font-size:18px;">⚠️</div>
-            <div class="contact-info">
-                <div class="contact-name" style="color:#f43f5e; font-weight:700;">Solicitudes de desbloqueo</div>
-                <div class="contact-message" id="ban-appeal-preview">${escapeHtml(data.senderName)}: ${escapeHtml(data.text)}</div>
-            </div>
-            <span class="badge" id="ban-appeal-badge">1</span>
-        `;
-        appealContact.onclick = () => openBanAppealsPanel();
-        contactList.insertBefore(appealContact, contactList.firstChild);
-    } else {
-        // Update preview and increment badge
-        const preview = document.getElementById('ban-appeal-preview');
-        if (preview) preview.textContent = `${data.senderName}: ${data.text}`;
-        const badge = document.getElementById('ban-appeal-badge');
-        if (badge) badge.textContent = parseInt(badge.textContent || '0') + 1;
-    }
-}
-
-function openBanAppealsPanel() {
-    // Remove badge
-    const badge = document.getElementById('ban-appeal-badge');
-    if (badge) badge.textContent = '';
-
-    // Open a modal with all ban appeal messages
-    const modal = document.createElement('div');
-    modal.style.cssText = 'position:fixed; inset:0; background:rgba(0,0,0,0.5); z-index:9999; display:flex; align-items:center; justify-content:center; padding:20px;';
-    modal.innerHTML = `
-        <div style="background:#fff; border-radius:20px; width:100%; max-width:500px; max-height:80vh; display:flex; flex-direction:column; overflow:hidden; box-shadow:0 20px 60px rgba(0,0,0,0.3);">
-            <div style="background:#f43f5e; color:white; padding:16px 20px; font-weight:700; font-size:16px; display:flex; justify-content:space-between; align-items:center;">
-                <span>⚠️ Solicitudes de desbloqueo</span>
-                <span id="close-appeals" style="cursor:pointer; font-size:20px;">✕</span>
-            </div>
-            <div id="appeals-list" style="flex:1; overflow-y:auto; padding:16px; display:flex; flex-direction:column; gap:12px;">
-                <div style="text-align:center; color:#999; font-size:14px;">Cargando...</div>
-            </div>
-        </div>
-    `;
-    document.body.appendChild(modal);
-    document.getElementById('close-appeals').onclick = () => modal.remove();
-    modal.onclick = (e) => { if (e.target === modal) modal.remove(); };
-
-    // Load all ban appeals grouped by user
-    db.collection('messages')
-        .where('receiverId', '==', currentUserData.uid)
-        .where('isBanAppeal', '==', true)
-        .get()
-        .then(snap => {
-            const list = document.getElementById('appeals-list');
-            if (!list) return;
-            if (snap.empty) {
-                list.innerHTML = '<div style="text-align:center; color:#999; font-size:14px; padding:20px;">No hay solicitudes</div>';
-                return;
-            }
-            list.innerHTML = '';
-            // Group by sender
-            const grouped = {};
-            snap.docs.forEach(doc => {
-                const d = doc.data();
-                if (!grouped[d.senderId]) grouped[d.senderId] = { name: d.senderName, messages: [] };
-                grouped[d.senderId].messages.push(d);
-            });
-            Object.entries(grouped).forEach(([uid, group]) => {
-                const userSection = document.createElement('div');
-                userSection.style.cssText = 'border:1px solid #f43f5e; border-radius:12px; overflow:hidden;';
-                userSection.innerHTML = `
-                    <div style="background:#fff5f5; padding:10px 14px; font-weight:700; color:#f43f5e; font-size:14px; display:flex; justify-content:space-between; align-items:center;">
-                        <span>👤 ${escapeHtml(group.name)}</span>
-                        <button onclick="window._unbanUser('${uid}', this)" style="background:#42A5F5; color:white; border:none; border-radius:8px; padding:5px 12px; cursor:pointer; font-size:12px; font-weight:600;">Desbloquear</button>
-                    </div>
-                    <div style="padding:10px 14px; display:flex; flex-direction:column; gap:6px;">
-                        ${group.messages.map(m => `<div style="background:#f8fafc; border-radius:8px; padding:8px 12px; font-size:13px; color:#1a2a3a;">${escapeHtml(m.text)} <span style="color:#999; font-size:11px; float:right;">${m.time||''}</span></div>`).join('')}
-                    </div>
-                `;
-                list.appendChild(userSection);
-            });
-        })
-        .catch(err => console.error('Error loading appeals:', err));
-
-    // Unban function
-    window._unbanUser = async (uid, btn) => {
-        btn.disabled = true;
-        btn.textContent = 'Desbloqueando...';
-        try {
-            await db.collection('users').doc(uid).update({ disabled: false, banUntil: null, strikes: 0 });
-            btn.textContent = '✅ Desbloqueado';
-            btn.style.background = '#22c55e';
-        } catch(e) {
-            btn.disabled = false;
-            btn.textContent = 'Error - reintentar';
-        }
-    };
 }
 
 // --- SEK-Time Call Logic ---
@@ -1009,7 +762,7 @@ function handleIncomingCall(msg) {
 
     const callerDisplayName = getDisplayName(caller);
     callerName.textContent = callerDisplayName;
-    callerAvatar.src = `https://ui-avatars.com/api/?name=${encodeURIComponent(callerDisplayName)}&background=random&color=fff&size=200`;
+    callerAvatar.src = getAvatarUrl(caller, 'random', 200);
     callTypeText.textContent = msg.audioOnly ? "Llamada de voz entrante..." : "Videollamada entrante...";
 
     incomingCallOverlay.classList.add('active');
@@ -1245,16 +998,29 @@ adminCreateForm.addEventListener('submit', async (e) => {
 
 function setupUsersListener() {
     unsubscribeUsers = db.collection("users").onSnapshot((snapshot) => {
+        const prevTypingAt = new Map(allUsers.map(u => [u.uid, u.typingAt]));
         allUsers = [];
         snapshot.forEach(doc => {
             if (doc.id !== auth.currentUser.uid) {
-                allUsers.push({ uid: doc.id, ...doc.data() });
+                const u = { uid: doc.id, ...doc.data() };
+                allUsers.push(u);
+                // Feature 1: no dependemos del reloj del otro dispositivo; anotamos CUÁNDO
+                // vimos cambiar su typingAt y lo damos por vigente unos segundos.
+                if (u.typingTo && prevTypingAt.has(u.uid) && u.typingAt !== prevTypingAt.get(u.uid)) {
+                    typingSeenAt[u.uid] = Date.now();
+                }
             } else {
                 currentUserData = { uid: doc.id, ...doc.data() };
             }
         });
         renderContacts();
-        setupGroupsListener(); // Refresh groups too
+        // Antes se re-suscribían los grupos en CADA cambio de presencia (muy pesado,
+        // y con el indicador de escritura habría sido peor). Una sola vez basta:
+        // el listener de grupos ya es en vivo.
+        if (!groupsListenerActive) {
+            groupsListenerActive = true;
+            setupGroupsListener();
+        }
         if (activeChatUser && !activeChatUser.isGroup) {
             const updatedActive = allUsers.find(u => u.uid === activeChatUser.uid);
             if (updatedActive) {
@@ -1293,6 +1059,14 @@ function setupGroupsListener() {
 
 function updateHeaderStatus() {
     if (!activeChatUser) return;
+
+    // Feature 1: indicador de escritura
+    const typingText = getTypingText(activeChatUser);
+    if (typingText) {
+        chatStatus.classList.add('online');
+        chatStatus.innerHTML = `<span class="typing-inline">${escapeHtml(typingText)}<span class="typing-dots"><span></span><span></span><span></span></span></span>`;
+        return;
+    }
 
     if (activeChatUser.isGroup) {
         chatStatus.textContent = `${activeChatUser.members.length} miembros`;
@@ -1359,6 +1133,7 @@ function setupMessagesListener() {
             const isGroupWithMe = msg.groupId && allGroups.some(g => g.uid === msg.groupId);
 
             if (isDirectToMe || isGroupWithMe) {
+                playNotificationSound();
                 const chatIsOpen = activeChatUser && (
                     activeChatUser.uid === msg.senderId ||
                     (activeChatUser.isGroup && activeChatUser.uid === msg.groupId)
@@ -1384,6 +1159,7 @@ function setupMessagesListener() {
             return ta - tb;
         });
         allMessages = merged;
+        markDelivered();
 
         allMessages.forEach(msg => {
             if (msg.readBy && msg.readBy.includes(uid)) {
@@ -1478,7 +1254,7 @@ function sendBrowserNotification(msg) {
 
     const notification = new Notification(`💬 ${senderName} te ha escrito`, {
         body: body,
-        icon: `https://ui-avatars.com/api/?name=${encodeURIComponent(senderName)}&background=00a884&color=fff&size=64`,
+        icon: getAvatarUrl(sender || { name: senderName }, '00a884', 64),
         badge: `https://ui-avatars.com/api/?name=SEK&background=00a884&color=fff&size=32`,
         tag: msg.senderId // Agrupa notificaciones del mismo usuario
     });
@@ -1621,6 +1397,8 @@ function renderContacts(filter = '') {
             else if (last.type === 'call') lastText = '📞 Llamada';
             else lastText = escapeHtml(last.text); // XSS fix: escape user-generated text
         }
+        const typingTxt = getTypingText(entity);
+        if (typingTxt) lastText = `<span class="typing-inline">${escapeHtml(typingTxt)}...</span>`;
 
         const item = document.createElement('div');
         item.className = 'contact-item' + (isPinned ? ' pinned' : '');
@@ -1628,7 +1406,7 @@ function renderContacts(filter = '') {
 
         const avatar = isGroup ?
             `https://ui-avatars.com/api/?name=${encodeURIComponent(entity.name)}&background=6366f1&color=fff` :
-            `https://ui-avatars.com/api/?name=${encodeURIComponent(getDisplayName(entity))}&background=random&color=fff`;
+            getAvatarUrl(entity, 'random', 100);
 
         const indicator = (!isGroup && entity.status === "online") ? '<div class="online-indicator"></div>' : '';
         const roleClass = `role-${entity.role}`;
@@ -1734,8 +1512,14 @@ async function togglePin(entityId) {
 }
 
 function renderMessages() {
+    // Se recuerda el scroll: cada tick/reacción nueva provoca un re-render y antes
+    // te devolvía siempre al final aunque estuvieras leyendo mensajes antiguos.
+    const prevTop = chatMessages.scrollTop;
+    const nearBottom = (chatMessages.scrollHeight - chatMessages.scrollTop - chatMessages.clientHeight) < 160;
     Array.from(chatMessages.children).forEach(c => { if (c.id !== 'welcome-message') c.remove(); });
     if (!activeChatUser) return;
+    const chatChanged = lastRenderedChatUid !== activeChatUser.uid;
+    lastRenderedChatUid = activeChatUser.uid;
 
     const messagesToShow = activeChatUser.isGroup ?
         allMessages.filter(m => m.groupId === activeChatUser.uid) :
@@ -1807,9 +1591,19 @@ function renderMessages() {
                 startCall(msg.audioOnly || false, true, caller);
             };
         } else if (msg.type === 'audio') {
-            // V10 FIX: Use safe URL from Storage and avoid XSS in attributes
-            const safeAudioUrl = (msg.text.startsWith('data:audio/') || msg.text.startsWith('https://')) ? msg.text : '';
-            el.innerHTML = `${replyHtml}${senderName}<div class="voice-message-bubble"><i class="fas fa-microphone"></i><audio controls src="${escapeHtml(safeAudioUrl)}"></audio></div><span class="time">${msg.time}</span>${optionsHtml}`;
+            if (msg.audioId) {
+                // Nota de voz nueva: se descarga solo al pulsar "Escuchar" (el historial no pesa)
+                el.innerHTML = `${replyHtml}${senderName}<div class="voice-message-bubble"><button type="button" class="voice-play-btn" data-audio-id="${escapeHtml(msg.audioId)}"><i class="fas fa-play"></i> Escuchar nota de voz</button></div><span class="time">${msg.time}</span>${optionsHtml}`;
+                const playBtn = el.querySelector('.voice-play-btn');
+                if (playBtn) playBtn.addEventListener('click', () => loadAndPlayAudio(msg.audioId, playBtn));
+            } else {
+                // Audios antiguos: solo se aceptan URLs https o audio embebido
+                const rawAudio = typeof msg.text === 'string' ? msg.text : '';
+                const safeAudioUrl = (rawAudio.startsWith('https://') || rawAudio.startsWith('data:audio/')) ? rawAudio : '';
+                el.innerHTML = `${replyHtml}${senderName}<div class="voice-message-bubble"><i class="fas fa-microphone"></i><audio controls></audio></div><span class="time">${msg.time}</span>${optionsHtml}`;
+                const legacyAudio = el.querySelector('audio');
+                if (legacyAudio && safeAudioUrl) legacyAudio.src = safeAudioUrl;
+            }
         } else if (msg.type === 'image') {
            const safeImgUrl = msg.text.startsWith('https://') ? msg.text : '';
            el.innerHTML = `${replyHtml}${senderName}<img src="${escapeHtml(safeImgUrl)}" style="max-width:100%; border-radius:10px; cursor:pointer;" onclick="window.open('${escapeHtml(safeImgUrl)}', '_blank')"><span class="time">${msg.time}</span>${optionsHtml}`;
@@ -1818,10 +1612,14 @@ function renderMessages() {
            el.innerHTML = `${replyHtml}${senderName}<div class="file-attachment"><i class="fas fa-file-alt"></i> <a href="${escapeHtml(safeFileUrl)}" target="_blank" style="color:white; text-decoration:underline;">Ver archivo adjunto</a></div><span class="time">${msg.time}</span>${optionsHtml}`;
         } else {
             // V3 FIX: text messages from users MUST be escaped to prevent XSS.
-            const safeText = escapeHtml(msg.text);
+            // Los saltos de línea se escriben DESPUÉS de escapar, así que no abren la puerta a HTML ajeno.
+            const safeText = escapeHtml(msg.text).replace(/\r?\n/g, '<br>');
             el.innerHTML = `${replyHtml}${senderName}${safeText}${editedHtml}<span class="time">${msg.time}</span>${optionsHtml}`;
         }
         
+        // v3.4.9: ticks de lectura (✓ ✓✓), reacciones y pulsación larga
+        decorateMessage(el, msg, isMine);
+
         // Touch events for Swipe to Reply
         let touchStartX = 0;
         let touchEndX = 0;
@@ -1848,12 +1646,36 @@ function renderMessages() {
 
         chatMessages.appendChild(el);
     });
-    setTimeout(() => { chatMessages.scrollTop = chatMessages.scrollHeight; }, 50);
+    if (chatChanged || nearBottom) {
+        setTimeout(() => { chatMessages.scrollTop = chatMessages.scrollHeight; }, 50);
+    } else {
+        chatMessages.scrollTop = prevTop;
+    }
+    applyChatSearchHighlight(false);
+    refreshVoiceButtons();
 }
 
 sendBtn.addEventListener('click', () => sendMessage());
-messageInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') sendMessage(); });
+// v3.4.11: Enter envía; Mayús+Enter (o Ctrl+Enter) deja pasar el salto de línea nativo del textarea.
+// e.isComposing evita enviar al confirmar una palabra con el teclado de predicción/IME.
+messageInput.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    if (e.shiftKey) return;
+    e.preventDefault();
+    sendMessage();
+});
+
+// El campo crece con cada línea (máx. 6) y luego muestra scroll interno.
+function autoSizeMessageInput() {
+    messageInput.style.height = 'auto';
+    const full = messageInput.scrollHeight;
+    if (!full) { messageInput.style.height = ''; return; } // oculto (grabando/otra pantalla): no fijar 0px
+    messageInput.style.height = Math.min(full, 120) + 'px';
+    messageInput.style.overflowY = full > 120 ? 'auto' : 'hidden';
+}
+
 messageInput.addEventListener('input', () => {
+    autoSizeMessageInput();
     if (messageInput.value.trim().length > 0) {
         sendBtn.style.display = 'flex';
         voiceBtn.style.display = 'none';
@@ -1863,7 +1685,7 @@ messageInput.addEventListener('input', () => {
     }
 });
 
-async function sendMessage(overrideText = null, type = 'text', audioOnly = false) {
+async function sendMessage(overrideText = null, type = 'text', audioOnly = false, extra = null) {
     const text = overrideText || messageInput.value.trim();
     if (!text || !activeChatUser) return;
 
@@ -1883,9 +1705,16 @@ async function sendMessage(overrideText = null, type = 'text', audioOnly = false
                 isEdited: true
             });
             editingMessageId = null; // Reset
-            cancelReplyMode(); // Limpiar UI por si acaso
+            replyingToMessage = null;
+            // FIX: cancelReplyMode() solo vacía el input si editingMessageId sigue activo,
+            // y aquí ya se había puesto a null, así que el texto editado se quedaba escrito.
+            messageInput.value = '';
+            messageInput.dispatchEvent(new Event('input'));
+            const editBox = document.getElementById('reply-box-input');
+            if (editBox) editBox.classList.remove('active');
         } catch (e) {
             console.error("Error al editar mensaje:", e);
+            alert("No se pudo editar el mensaje. Inténtalo de nuevo.");
         }
         return;
     }
@@ -1903,6 +1732,7 @@ async function sendMessage(overrideText = null, type = 'text', audioOnly = false
         timestamp: firebase.firestore.FieldValue.serverTimestamp(),
         readBy: [auth.currentUser.uid] // Sender has already "read" it
     };
+    if (extra) Object.assign(messageData, extra);
 
     // Agregar contexto de respuesta si existe
     if (replyingToMessage) {
@@ -1974,6 +1804,7 @@ window.startEditingMessage = function(msgId) {
 
     editingMessageId = msgId;
     messageInput.value = msg.text;
+    messageInput.dispatchEvent(new Event('input')); // muestra el botón de enviar
     messageInput.focus();
     // Reutilizamos la caja de reply visual para notificar que estamos editando
     const replyBox = document.getElementById('reply-box-input');
@@ -2003,6 +1834,7 @@ function cancelReplyMode() {
     if(editingMessageId) {
         editingMessageId = null;
         messageInput.value = '';
+        messageInput.dispatchEvent(new Event('input'));
     }
     const replyBox = document.getElementById('reply-box-input');
     if (replyBox) replyBox.classList.remove('active');
@@ -2205,7 +2037,7 @@ function openChatWith(entity) {
     activeContactName.textContent = entity.isGroup ? entity.name : getDisplayName(entity);
     const avatar = entity.isGroup ?
         `https://ui-avatars.com/api/?name=${encodeURIComponent(entity.name)}&background=6366f1&color=fff` :
-        `https://ui-avatars.com/api/?name=${encodeURIComponent(getDisplayName(entity))}&background=random&color=fff`;
+        getAvatarUrl(entity, 'random', 100);
     activeContactImg.src = avatar;
 
     chatHeaderInfo.classList.add('active');
@@ -2246,6 +2078,7 @@ function renderDirectory(filter = "") {
         uid: u.uid,
         name: u.name,
         phoneNumber: u.phoneNumber,
+        photoURL: u.photoURL,
         isRegistered: true
     }));
 
@@ -2270,7 +2103,7 @@ function renderDirectory(filter = "") {
         // V3 FIX: escape user data before inserting into innerHTML
         const safeName = escapeHtml(user.name);
         const safePhone = escapeHtml(user.phoneNumber || '—');
-        const avatar = `https://ui-avatars.com/api/?name=${encodeURIComponent(user.name)}&background=random&color=fff`;
+        const avatar = getAvatarUrl(user, 'random', 100);
 
         item.innerHTML = `
             <div class="directory-item-info">
@@ -2327,116 +2160,33 @@ if (contactSearchInput) {
         renderContacts(e.target.value.toLowerCase());
     });
 }
-// --- Full Emoji Picker ---
-const EMOJI_CATS = [
-    { name:'Recientes', icon:'🕐', emojis:[] },
-    { name:'Caras', icon:'😀', emojis:['😀','😁','😂','🤣','😃','😄','😅','😆','😉','😊','😋','😎','😍','🥰','😘','😗','😙','😚','🙂','🤗','🤩','🤔','🤨','😐','😑','😶','🙄','😏','😣','😥','😮','🤐','😯','😪','😫','🥱','😴','😌','😛','😜','😝','🤤','😒','😔','😞','😟','😠','😡','🤬','😤','😢','😭','😩','🥺','😲','😳','🥵','🥶','😱','😨','😰','😓','😬','🤫','🥸','🤓','🥳','😇','🤠','🤡','🥹','🙃','🫠','🫡','🫤','🤯','😵','🥴','😷','🤒','🤕','🤢','🤮','🤧','😈','👿','💀','☠️','💩','👹','👺','👻','👽','👾','🤖'] },
-    { name:'Gestos', icon:'👋', emojis:['👋','🤚','🖐️','✋','🖖','🫱','🫲','🫳','🫴','👌','🤌','🤏','✌️','🤞','🫰','🤟','🤘','🤙','👈','👉','👆','🖕','👇','☝️','🫵','👍','👎','✊','👊','🤛','🤜','👏','🫶','🙌','👐','🤲','🙏','✍️','💅','🤳','💪','🦾','🦵','🦶','👂','🦻','👃','👀','👁️','👅','👄','💋'] },
-    { name:'Personas', icon:'👨', emojis:['👶','🧒','👦','👧','🧑','👱','👨','🧔','👩','🧓','👴','👵','🙍','🙎','🙅','🙆','💁','🙋','🧏','🙇','🤦','🤷','👮','🕵️','💂','🥷','👷','🤴','👸','👳','👲','🧕','🤵','👰','🤰','🤱','👼','🎅','🤶','🦸','🦹','🧙','🧚','🧛','🧜','🧝','🧞','🧟','💆','💇','🚶','🧍','🧎','🏃','💃','🕺','👫','👬','👭','💏','💑','👪'] },
-    { name:'Animales', icon:'🐶', emojis:['🐶','🐱','🐭','🐹','🐰','🦊','🐻','🐼','🐨','🐯','🦁','🐮','🐷','🐸','🐵','🙈','🙉','🙊','🐔','🐧','🐦','🐤','🦆','🦅','🦉','🦇','🐺','🐗','🐴','🦄','🐝','🐛','🦋','🐌','🐞','🐜','🦟','🦗','🕷️','🦂','🐢','🐍','🦎','🐙','🦑','🦐','🦀','🐡','🐠','🐟','🐬','🐳','🐋','🦈','🐊','🐅','🐆','🦓','🦍','🐘','🦛','🦏','🐪','🐫','🦒','🦘','🐃','🐂','🐄','🐎','🐖','🐏','🐑','🐕','🐩','🐈','🐓','🦃','🦚','🦜','🦢','🕊️','🐇','🦝','🦦','🦥','🐁','🐀','🐿️','🦔','🐾','🌵','🎄','🌲','🌳','🌴','🌱','🌿','☘️','🍀','🍃','🍂','🍁','🍄','🌾','💐','🌷','🌹','🌺','🌸','🌼','🌻'] },
-    { name:'Comida', icon:'🍕', emojis:['🍏','🍎','🍐','🍊','🍋','🍌','🍉','🍇','🍓','🫐','🍒','🍑','🥭','🍍','🥥','🥝','🍅','🍆','🥑','🥦','🥬','🥒','🌶️','🧄','🧅','🥔','🍠','🥐','🥯','🍞','🥖','🧀','🥚','🍳','🥞','🧇','🥓','🥩','🍗','🍖','🌭','🍔','🍟','🍕','🥪','🥙','🌮','🌯','🥗','🥘','🍝','🍜','🍲','🍛','🍣','🍱','🥟','🍤','🍙','🍚','🍘','🍥','🧁','🍰','🎂','🍮','🍭','🍬','🍫','🍿','🍩','🍪','🍯','🧃','🥤','🧋','☕','🫖','🍵','🍺','🍻','🥂','🍷','🥃','🍸','🍹','🍾','🧊'] },
-    { name:'Actividades', icon:'⚽', emojis:['⚽','🏀','🏈','⚾','🥎','🎾','🏐','🏉','🥏','🎱','🏓','🏸','🏒','🥊','🥋','🎽','🛹','🛼','🛷','🥌','🎿','⛷️','🏂','🏋️','🤼','🤸','⛹️','🤺','🧘','🏊','🏄','🚣','🧗','🚵','🚴','🏆','🥇','🥈','🥉','🏅','🎖️','🎪','🎭','🎨','🎬','🎤','🎧','🎼','🎹','🥁','🎷','🎺','🎸','🎻','🎲','♟️','🎯','🎳','🎮','🎰','🧩','🧸','🎉','🎊','🎈','🎀','🎁','🎗️'] },
-    { name:'Viajes', icon:'🚗', emojis:['🚗','🚕','🚙','🚌','🚎','🏎️','🚓','🚑','🚒','🚐','🛻','🚚','🚛','🚜','🏍️','🛵','🚲','🛴','🛹','⚓','⛵','🚤','🛥️','🛳️','🚢','✈️','🛩️','💺','🚁','🚀','🛸','🌍','🌎','🌏','🗺️','🧭','🏔️','⛰️','🌋','🏕️','🏖️','🏜️','🏝️','🏟️','🏛️','🏗️','🏠','🏡','🏢','🏣','🏤','🏥','🏦','🏨','🏩','🏪','🏫','🏬','🏭','🏯','🏰','💒','🗼','🗽','⛪','🕌','⛲','⛺','🌁','🌃','🏙️','🌄','🌅','🌆','🌇','🌉','🎠','🎡','🎢'] },
-    { name:'Objetos', icon:'💡', emojis:['⌚','📱','💻','⌨️','🖥️','🖨️','🖱️','💾','💿','📀','📷','📸','📹','🎥','📞','☎️','📺','📻','🧭','⏰','🕰️','⌛','⏳','📡','🔋','🔌','💡','🔦','🕯️','🧯','💸','💵','💴','💶','💷','💰','💳','💎','⚖️','🧲','🔧','🔩','⚙️','🔗','🧰','🔨','⚒️','🛠️','🔪','⚔️','🛡️','🔮','🪄','🔐','🔏','🔒','🔓','🔑','🗝️','📝','✏️','🖊️','📖','📚','📰','📋','📁','📂','📅','📌','📍','📎','✂️','🗑️','🔎','🔍','🔭','🔬','🩺','💊','💉','🧬','🦠','🧪','🧫','🧲','🪞','🪟','🛋️','🪑','🚿','🛁','🧹','🧺','🧻','🪣','🧼','🫧','🧽','🧴','🛒'] },
-    { name:'Símbolos', icon:'❤️', emojis:['❤️','🧡','💛','💚','💙','💜','🖤','🤍','🤎','💔','❤️‍🔥','❤️‍🩹','💕','💞','💓','💗','💖','💘','💝','💟','☮️','✝️','☪️','🕉️','☸️','✡️','☯️','☦️','🛐','⛎','♈','♉','♊','♋','♌','♍','♎','♏','♐','♑','♒','♓','🆔','☢️','☣️','♻️','✅','❌','⭕','🛑','⛔','🚫','💯','💢','♨️','❗','❕','❓','❔','‼️','⁉️','🔴','🟠','🟡','🟢','🔵','🟣','🟤','⚫','⚪','🟥','🟧','🟨','🟩','🟦','🟪','🟫','⬛','⬜','▪️','▫️','🔶','🔷','🔸','🔹','🔺','🔻','💠','🔘','🔳','🔲','🏁','🚩','🎌','🏴','🏳️'] },
-];
+if (emojiBtn) {
+    emojiBtn.addEventListener('click', () => {
+        if (emojiPicker) {
+            emojiPicker.remove();
+            emojiPicker = null;
+            return;
+        }
 
-let emojiRecentList = [];
-try { emojiRecentList = JSON.parse(localStorage.getItem('emojiRecent') || '[]'); } catch(e){}
-let emojiCurrentCat = 1;
+        emojiPicker = document.createElement('div');
+        emojiPicker.className = 'emoji-picker';
 
-function saveRecentEmoji(emoji) {
-    emojiRecentList = [emoji, ...emojiRecentList.filter(e => e !== emoji)].slice(0, 30);
-    try { localStorage.setItem('emojiRecent', JSON.stringify(emojiRecentList)); } catch(e){}
-    EMOJI_CATS[0].emojis = emojiRecentList;
-}
+        const emojis = ["😀", "😂", "🥰", "😍", "😎", "🤔", "😜", "😇", "🥳", "😭", "👍", "❤️", "🔥", "✨", "🙌", "🙏", "🚀", "🎉"];
 
-function renderEmojiGrid(grid, emojis) {
-    grid.innerHTML = '';
-    if (!emojis || emojis.length === 0) {
-        grid.innerHTML = '<div style="grid-column:1/-1;text-align:center;padding:20px;color:#888;font-size:13px;">Sin emojis recientes</div>';
-        return;
-    }
-    emojis.forEach(emoji => {
-        const span = document.createElement('span');
-        span.className = 'emoji-item';
-        span.textContent = emoji;
-        span.onclick = (e) => {
-            e.stopPropagation();
-            if (messageInput) {
+        emojis.forEach(emoji => {
+            const span = document.createElement('span');
+            span.className = 'emoji-item';
+            span.textContent = emoji;
+            span.onclick = () => {
                 messageInput.value += emoji;
                 messageInput.focus();
+                // Trigger input event to show send button if needed
                 messageInput.dispatchEvent(new Event('input'));
-            }
-            saveRecentEmoji(emoji);
-        };
-        grid.appendChild(span);
-    });
-}
+            };
+            emojiPicker.appendChild(span);
+        });
 
-function buildEmojiPicker() {
-    EMOJI_CATS[0].emojis = emojiRecentList;
-    const picker = document.createElement('div');
-    picker.className = 'emoji-picker';
-    picker.id = 'emoji-picker-full';
-
-    const searchBar = document.createElement('div');
-    searchBar.className = 'emoji-search-bar';
-    const searchInput = document.createElement('input');
-    searchInput.type = 'text';
-    searchInput.placeholder = '🔍 Buscar emoji...';
-    searchInput.className = 'emoji-search-input';
-    searchBar.appendChild(searchInput);
-    picker.appendChild(searchBar);
-
-    const tabs = document.createElement('div');
-    tabs.className = 'emoji-tabs';
-    EMOJI_CATS.forEach((cat, i) => {
-        const tab = document.createElement('span');
-        tab.className = 'emoji-tab' + (i === emojiCurrentCat ? ' active' : '');
-        tab.textContent = cat.icon;
-        tab.title = cat.name;
-        tab.onclick = (e) => {
-            e.stopPropagation();
-            emojiCurrentCat = i;
-            document.querySelectorAll('.emoji-tab').forEach(t => t.classList.remove('active'));
-            tab.classList.add('active');
-            catLabel.textContent = EMOJI_CATS[i].name;
-            searchInput.value = '';
-            renderEmojiGrid(grid, EMOJI_CATS[i].emojis);
-        };
-        tabs.appendChild(tab);
-    });
-    picker.appendChild(tabs);
-
-    const catLabel = document.createElement('div');
-    catLabel.className = 'emoji-cat-label';
-    catLabel.textContent = EMOJI_CATS[emojiCurrentCat].name;
-    picker.appendChild(catLabel);
-
-    const grid = document.createElement('div');
-    grid.className = 'emoji-grid';
-    renderEmojiGrid(grid, EMOJI_CATS[emojiCurrentCat].emojis);
-    picker.appendChild(grid);
-
-    searchInput.addEventListener('input', (e) => {
-        e.stopPropagation();
-        const q = e.target.value.trim();
-        catLabel.textContent = q ? 'Resultados' : EMOJI_CATS[emojiCurrentCat].name;
-        renderEmojiGrid(grid, q ? EMOJI_CATS.slice(1).flatMap(c => c.emojis) : EMOJI_CATS[emojiCurrentCat].emojis);
-    });
-    searchInput.addEventListener('click', e => e.stopPropagation());
-
-    return picker;
-}
-
-if (emojiBtn) {
-    emojiBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (emojiPicker) { emojiPicker.remove(); emojiPicker = null; return; }
-        emojiPicker = buildEmojiPicker();
-        const area = document.getElementById('chat-input-area');
-        if (area) area.appendChild(emojiPicker);
+        document.getElementById('chat-input-area').appendChild(emojiPicker);
     });
 }
 
@@ -2507,4 +2257,686 @@ btnSaveAlias.addEventListener('click', async () => {
         console.error("Error guardando alias:", e);
         alert("Error al guardar el alias. Inténtalo de nuevo.");
     }
+});
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+// NUEVAS FUNCIONES v3.4.9
+// 1 Escritura · 2 Ticks · 3 Reacciones · 4 Foto de perfil
+// 5 Editar (arreglos arriba) · 6 Buscar en chat · 7 Tema · 8 Sonidos
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ─── 1. Indicador de escritura ─────────────────────────────────────────────
+// Se guarda en el propio documento del usuario (typingTo / typingAt), que las reglas
+// actuales ya permiten escribir. Máx. 1 escritura cada 3 s mientras tecleas.
+let typingTimer = null;
+let lastTypingWrite = 0;
+let typingActiveFor = null;
+let typingWasActive = false;
+const TYPING_FRESH_MS = 6500;
+
+function isUserTypingIn(u, ctxId) {
+    return u.typingTo === ctxId && (Date.now() - (typingSeenAt[u.uid] || 0)) < TYPING_FRESH_MS;
+}
+
+function getTypingText(entity) {
+    if (!entity || !auth.currentUser) return '';
+    if (entity.isGroup) {
+        const members = entity.members || [];
+        const names = allUsers
+            .filter(u => members.includes(u.uid) && isUserTypingIn(u, entity.uid))
+            .map(u => getDisplayName(u));
+        if (names.length === 0) return '';
+        if (names.length === 1) return `${names[0]} está escribiendo`;
+        if (names.length === 2) return `${names[0]} y ${names[1]} están escribiendo`;
+        return 'Varios están escribiendo';
+    }
+    const u = allUsers.find(x => x.uid === entity.uid);
+    return (u && isUserTypingIn(u, auth.currentUser.uid)) ? 'escribiendo' : '';
+}
+
+function notifyTyping() {
+    if (!auth.currentUser || !activeChatUser || editingMessageId) return;
+    if (messageInput.value.trim() === '') { stopTyping(); return; }
+    const now = Date.now();
+    if (typingActiveFor !== activeChatUser.uid || now - lastTypingWrite > 3000) {
+        lastTypingWrite = now;
+        typingActiveFor = activeChatUser.uid;
+        db.collection("users").doc(auth.currentUser.uid)
+            .update({ typingTo: activeChatUser.uid, typingAt: now })
+            .catch(() => { });
+    }
+    clearTimeout(typingTimer);
+    typingTimer = setTimeout(stopTyping, 4000);
+}
+
+function stopTyping() {
+    clearTimeout(typingTimer);
+    if (!typingActiveFor) return;
+    typingActiveFor = null;
+    lastTypingWrite = 0;
+    if (auth.currentUser) {
+        db.collection("users").doc(auth.currentUser.uid)
+            .update({ typingTo: null, typingAt: null })
+            .catch(() => { });
+    }
+}
+
+messageInput.addEventListener('input', notifyTyping);
+messageInput.addEventListener('blur', stopTyping);
+messageInput.addEventListener('keydown', (e) => {
+    // Esc cancela una edición o una respuesta en curso
+    if (e.key === 'Escape' && (editingMessageId || replyingToMessage)) cancelReplyMode();
+});
+
+// Caducidad si el otro cierra la pestaña a medias: refresca cuando deja de estar vigente.
+setInterval(() => {
+    if (!auth.currentUser) return;
+    const active = allUsers.some(u => u.typingTo && (Date.now() - (typingSeenAt[u.uid] || 0)) < TYPING_FRESH_MS);
+    if (typingWasActive && !active) {
+        updateHeaderStatus();
+        const f = document.getElementById('contact-search-input');
+        renderContacts(f ? f.value.toLowerCase() : '');
+    }
+    typingWasActive = active;
+}, 2000);
+
+
+// ─── 2. Confirmaciones de lectura (✓ enviado, ✓✓ recibido, ✓✓ azul leído) ──
+// "Recibido" = el dispositivo del destinatario ya tiene el mensaje (deliveredTo).
+// "Leído" reutiliza readBy, que la app ya actualizaba al abrir el chat.
+const deliveredPending = new Set();
+
+function markDelivered() {
+    if (!auth.currentUser) return;
+    const uid = auth.currentUser.uid;
+    const myGroupIds = new Set(allGroups.map(g => g.uid));
+    const toMark = allMessages.filter(m =>
+        m.senderId !== uid &&
+        m.type !== 'call' &&
+        !deliveredPending.has(m.id) &&
+        !(m.deliveredTo && m.deliveredTo.includes(uid)) &&
+        (m.receiverId === uid || (m.groupId && myGroupIds.has(m.groupId)))
+    );
+    if (toMark.length === 0) return;
+
+    // Firestore admite 500 operaciones por lote
+    for (let i = 0; i < toMark.length; i += 400) {
+        const batch = db.batch();
+        toMark.slice(i, i + 400).forEach(m => {
+            deliveredPending.add(m.id); // no se reintenta en esta sesión aunque falle
+            batch.update(db.collection("messages").doc(m.id), {
+                deliveredTo: firebase.firestore.FieldValue.arrayUnion(uid)
+            });
+        });
+        batch.commit().catch(e => console.warn("No se pudo marcar como recibido:", e.code || e.message));
+    }
+}
+
+function getTicksHtml(msg) {
+    if (!msg.timestamp || typeof msg.timestamp.toMillis !== 'function') {
+        return `<span class="msg-ticks" title="Enviando"><i class="far fa-clock" style="font-size:10px;letter-spacing:0;"></i></span>`;
+    }
+    const sender = msg.senderId;
+    let recipients;
+    if (msg.groupId) {
+        const g = allGroups.find(x => x.uid === msg.groupId);
+        recipients = g ? (g.members || []).filter(id => id !== sender) : [];
+    } else {
+        recipients = msg.receiverId ? [msg.receiverId] : [];
+    }
+    const readBy = msg.readBy || [];
+    const deliveredTo = msg.deliveredTo || [];
+    if (recipients.length === 0) return `<span class="msg-ticks" title="Enviado">✓</span>`;
+
+    if (recipients.every(r => readBy.includes(r))) {
+        return `<span class="msg-ticks read" title="Leído">✓✓</span>`;
+    }
+    if (recipients.every(r => deliveredTo.includes(r) || readBy.includes(r))) {
+        return `<span class="msg-ticks" title="Recibido">✓✓</span>`;
+    }
+    return `<span class="msg-ticks" title="Enviado">✓</span>`;
+}
+
+
+// ─── 3. Reacciones a mensajes ──────────────────────────────────────────────
+const REACTION_EMOJIS = ['❤️', '😂', '👍', '😮', '😢', '🙏'];
+let reactionPickerOpenedAt = 0;
+
+function decorateMessage(el, msg, isMine) {
+    if (msg.type === 'call') return;
+
+    // Ticks dentro de la hora del mensaje
+    if (isMine) {
+        const t = el.querySelector('.time');
+        if (t) t.insertAdjacentHTML('beforeend', getTicksHtml(msg));
+    }
+
+    // Reacciones existentes (se pintan con DOM/textContent y solo emojis de la lista)
+    const myUid = auth.currentUser.uid;
+    const counts = {};
+    Object.values(msg.reactions || {}).forEach(e => {
+        if (REACTION_EMOJIS.includes(e)) counts[e] = (counts[e] || 0) + 1;
+    });
+    const mineEmoji = msg.reactions && msg.reactions[myUid];
+    const keys = Object.keys(counts);
+    if (keys.length > 0) {
+        el.classList.add('has-reactions');
+        const bar = document.createElement('div');
+        bar.className = 'message-reactions';
+        keys.forEach(emoji => {
+            const chip = document.createElement('span');
+            if (emoji === mineEmoji) chip.className = 'mine';
+            chip.textContent = emoji;
+            if (counts[emoji] > 1) {
+                const c = document.createElement('span');
+                c.className = 'reaction-count';
+                c.textContent = ' ' + counts[emoji];
+                chip.appendChild(c);
+            }
+            bar.appendChild(chip);
+        });
+        el.appendChild(bar);
+    }
+
+    // Pulsación larga (móvil) o clic derecho (escritorio)
+    let lpTimer = null, sx = 0, sy = 0;
+    el.addEventListener('touchstart', (e) => {
+        sx = e.touches[0].clientX; sy = e.touches[0].clientY;
+        clearTimeout(lpTimer);
+        lpTimer = setTimeout(() => { lpTimer = null; showReactionPicker(el, msg); }, 500);
+    }, { passive: true });
+    el.addEventListener('touchmove', (e) => {
+        if (!lpTimer) return;
+        const t = e.touches[0];
+        if (Math.abs(t.clientX - sx) > 10 || Math.abs(t.clientY - sy) > 10) { clearTimeout(lpTimer); lpTimer = null; }
+    }, { passive: true });
+    ['touchend', 'touchcancel'].forEach(ev => el.addEventListener(ev, () => {
+        if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; }
+    }, { passive: true }));
+    el.addEventListener('contextmenu', (e) => {
+        // No se bloquea el menú nativo si hay texto seleccionado (para poder copiar)
+        if (window.getSelection && String(window.getSelection()).length > 0) return;
+        e.preventDefault();
+        showReactionPicker(el, msg);
+    });
+}
+
+function closeReactionPickers() {
+    document.querySelectorAll('.reaction-picker').forEach(p => p.remove());
+}
+
+function showReactionPicker(el, msg) {
+    closeReactionPickers();
+    const myEmoji = msg.reactions && msg.reactions[auth.currentUser.uid];
+    const picker = document.createElement('div');
+    picker.className = 'reaction-picker';
+    REACTION_EMOJIS.forEach(emoji => {
+        const s = document.createElement('span');
+        s.textContent = emoji;
+        if (emoji === myEmoji) s.classList.add('selected');
+        s.addEventListener('click', (e) => {
+            e.stopPropagation();
+            closeReactionPickers();
+            toggleReaction(msg.id, emoji);
+        });
+        picker.appendChild(s);
+    });
+    reactionPickerOpenedAt = Date.now();
+    el.appendChild(picker);
+}
+
+document.addEventListener('click', (e) => {
+    if (Date.now() - reactionPickerOpenedAt < 400) return; // ignora el "clic" que sigue a la pulsación larga
+    if (!e.target.closest('.reaction-picker')) closeReactionPickers();
+});
+
+async function toggleReaction(msgId, emoji) {
+    if (!auth.currentUser) return;
+    const uid = auth.currentUser.uid;
+    const msg = allMessages.find(m => m.id === msgId);
+    if (!msg || msg.isDeleted) return;
+    const current = msg.reactions && msg.reactions[uid];
+    try {
+        await db.collection("messages").doc(msgId).update({
+            [`reactions.${uid}`]: current === emoji
+                ? firebase.firestore.FieldValue.delete()   // mismo emoji otra vez = quitar
+                : emoji
+        });
+    } catch (e) {
+        console.error("Error al reaccionar:", e);
+    }
+}
+
+
+// ─── 4. Foto de perfil personalizada (guardada en el propio perfil, sin Storage) ──
+const avatarPreview = document.getElementById('avatar-preview');
+const btnChangeAvatar = document.getElementById('btn-change-avatar');
+const btnRemoveAvatar = document.getElementById('btn-remove-avatar');
+const avatarFileInput = document.getElementById('avatar-file-input');
+
+// Recorta cuadrado y reduce la foto a unos pocos KB para que quepa en Firestore
+function resizeImageToDataUrl(file, size = 128) {
+    return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+            URL.revokeObjectURL(url);
+            const render = (px, quality) => {
+                const c = document.createElement('canvas');
+                c.width = c.height = px;
+                const side = Math.min(img.width, img.height);
+                c.getContext('2d').drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, px, px);
+                return c.toDataURL('image/jpeg', quality);
+            };
+            let out = render(size, 0.8);
+            if (out.length > 40000) out = render(96, 0.6);
+            resolve(out);
+        };
+        img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Imagen no válida')); };
+        img.src = url;
+    });
+}
+
+function setAvatarBusy(busy) {
+    if (btnChangeAvatar) btnChangeAvatar.disabled = busy;
+    if (btnRemoveAvatar) btnRemoveAvatar.disabled = busy;
+}
+
+if (btnEditAlias && avatarPreview) {
+    btnEditAlias.addEventListener('click', () => {
+        avatarPreview.src = getAvatarUrl(currentUserData, '00a884', 200);
+    });
+}
+
+if (btnChangeAvatar && avatarFileInput) {
+    btnChangeAvatar.addEventListener('click', () => avatarFileInput.click());
+
+    avatarFileInput.addEventListener('change', async (e) => {
+        const file = e.target.files[0];
+        avatarFileInput.value = '';
+        if (!file) return;
+        if (!file.type.startsWith('image/')) { alert("Elige un archivo de imagen."); return; }
+
+        setAvatarBusy(true);
+        try {
+            const dataUrl = await resizeImageToDataUrl(file, 128);
+            if (!AVATAR_DATA_RE.test(dataUrl) || dataUrl.length > 45000) throw new Error('Foto demasiado grande');
+            await db.collection("users").doc(auth.currentUser.uid).update({ photoURL: dataUrl });
+            currentUserData.photoURL = dataUrl;
+            avatarPreview.src = dataUrl;
+            showChatScreen();
+        } catch (err) {
+            console.error("Error guardando foto de perfil:", err);
+            alert("No se pudo guardar la foto. Prueba con otra imagen.");
+        } finally {
+            setAvatarBusy(false);
+        }
+    });
+}
+
+if (btnRemoveAvatar) {
+    btnRemoveAvatar.addEventListener('click', async () => {
+        if (!currentUserData || !currentUserData.photoURL) return;
+        setAvatarBusy(true);
+        try {
+            await db.collection("users").doc(auth.currentUser.uid).update({
+                photoURL: firebase.firestore.FieldValue.delete()
+            });
+            delete currentUserData.photoURL;
+            avatarPreview.src = getAvatarUrl(currentUserData, '00a884', 200);
+            showChatScreen();
+        } catch (err) {
+            console.error("Error quitando foto:", err);
+            alert("No se pudo quitar la foto.");
+        } finally {
+            setAvatarBusy(false);
+        }
+    });
+}
+
+
+// ─── 6. Buscar dentro de un chat ───────────────────────────────────────────
+const chatSearchBar = document.getElementById('chat-search-bar');
+const chatSearchInput = document.getElementById('chat-search-input');
+const chatSearchCount = document.getElementById('chat-search-count');
+const btnChatSearch = document.getElementById('btn-chat-search');
+let chatSearchMatches = [];   // ids de mensaje que coinciden, en orden cronológico
+let chatSearchIndex = -1;
+let chatSearchChatUid = null;
+
+// Sin distinguir mayúsculas ni tildes ("cancion" encuentra "canción")
+function normalizeSearchText(s) {
+    return String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+}
+
+function openChatSearch() {
+    if (!activeChatUser) return;
+    chatSearchChatUid = activeChatUser.uid;
+    chatSearchBar.classList.add('active');
+    chatSearchInput.focus();
+    chatSearchInput.select();
+}
+
+function closeChatSearch() {
+    chatSearchBar.classList.remove('active');
+    chatSearchInput.value = '';
+    chatSearchCount.textContent = '';
+    chatSearchMatches = [];
+    chatSearchIndex = -1;
+    chatSearchChatUid = null;
+    chatMessages.querySelectorAll('.search-match, .search-match-current')
+        .forEach(m => m.classList.remove('search-match', 'search-match-current'));
+}
+
+function applyChatSearchHighlight(scrollToCurrent = false) {
+    if (!chatSearchBar || !chatSearchBar.classList.contains('active')) return;
+    if (!activeChatUser || activeChatUser.uid !== chatSearchChatUid) { closeChatSearch(); return; }
+
+    chatMessages.querySelectorAll('.search-match, .search-match-current')
+        .forEach(m => m.classList.remove('search-match', 'search-match-current'));
+
+    const q = normalizeSearchText(chatSearchInput.value.trim());
+    if (!q) { chatSearchMatches = []; chatSearchIndex = -1; chatSearchCount.textContent = ''; return; }
+
+    const visibleIds = Array.from(chatMessages.querySelectorAll('.message')).map(el => el.dataset.id);
+    chatSearchMatches = visibleIds.filter(id => {
+        const m = allMessages.find(x => x.id === id);
+        return m && m.type === 'text' && !m.isDeleted && normalizeSearchText(m.text).includes(q);
+    });
+
+    if (chatSearchMatches.length === 0) { chatSearchIndex = -1; chatSearchCount.textContent = '0'; return; }
+    if (chatSearchIndex < 0 || chatSearchIndex >= chatSearchMatches.length) {
+        chatSearchIndex = chatSearchMatches.length - 1; // empieza por el más reciente
+    }
+
+    chatSearchMatches.forEach((id, i) => {
+        const el = chatMessages.querySelector(`.message[data-id="${id}"]`);
+        if (el) el.classList.add(i === chatSearchIndex ? 'search-match-current' : 'search-match');
+    });
+    chatSearchCount.textContent = `${chatSearchIndex + 1}/${chatSearchMatches.length}`;
+
+    if (scrollToCurrent) {
+        const cur = chatMessages.querySelector(`.message[data-id="${chatSearchMatches[chatSearchIndex]}"]`);
+        if (cur) cur.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+}
+
+function stepChatSearch(dir) {
+    if (chatSearchMatches.length === 0) return;
+    chatSearchIndex = (chatSearchIndex + dir + chatSearchMatches.length) % chatSearchMatches.length;
+    applyChatSearchHighlight(true);
+}
+
+if (btnChatSearch && chatSearchBar) {
+    btnChatSearch.addEventListener('click', () => {
+        if (chatSearchBar.classList.contains('active')) closeChatSearch(); else openChatSearch();
+    });
+    chatSearchInput.addEventListener('input', () => { chatSearchIndex = -1; applyChatSearchHighlight(true); });
+    chatSearchInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); stepChatSearch(e.shiftKey ? 1 : -1); }
+        else if (e.key === 'Escape') closeChatSearch();
+    });
+    document.getElementById('chat-search-prev').addEventListener('click', () => stepChatSearch(-1));
+    document.getElementById('chat-search-next').addEventListener('click', () => stepChatSearch(1));
+    document.getElementById('chat-search-close').addEventListener('click', closeChatSearch);
+}
+
+
+// ─── 7. Modo oscuro / claro ────────────────────────────────────────────────
+const btnThemeToggle = document.getElementById('btn-theme-toggle');
+
+function applyTheme(theme, persist = true) {
+    if (theme === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+    else document.documentElement.removeAttribute('data-theme');
+    if (btnThemeToggle) {
+        btnThemeToggle.classList.toggle('fa-sun', theme === 'dark');
+        btnThemeToggle.classList.toggle('fa-moon', theme !== 'dark');
+    }
+    if (persist) { try { localStorage.setItem('chatsek-theme', theme); } catch (e) { } }
+}
+
+applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light', false);
+if (btnThemeToggle) {
+    btnThemeToggle.addEventListener('click', () => {
+        applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
+    });
+}
+
+
+// ─── 8. Sonidos de notificación ────────────────────────────────────────────
+// Los sonidos se sintetizan con Web Audio: sin archivos externos, sin CSP extra.
+const SOUND_PREFS_KEY = 'chatsek-sound';
+let soundPrefs = { sound: 'ding', volume: 0.6 };
+try {
+    const saved = JSON.parse(localStorage.getItem(SOUND_PREFS_KEY) || 'null');
+    if (saved && typeof saved === 'object') {
+        if (['ding', 'pop', 'bell', 'chime', 'off'].includes(saved.sound)) soundPrefs.sound = saved.sound;
+        if (typeof saved.volume === 'number' && saved.volume >= 0 && saved.volume <= 1) soundPrefs.volume = saved.volume;
+    }
+} catch (e) { }
+
+const SOUND_DEFS = {
+    ding:  [{ f: 880, t: 0, d: 0.22 }, { f: 1320, t: 0.09, d: 0.32 }],
+    pop:   [{ f: 620, t: 0, d: 0.09, type: 'triangle' }, { f: 420, t: 0.05, d: 0.09, type: 'triangle' }],
+    bell:  [{ f: 659, t: 0, d: 0.9 }, { f: 1318, t: 0, d: 0.6 }, { f: 1976, t: 0, d: 0.35 }],
+    chime: [{ f: 784, t: 0, d: 0.22 }, { f: 988, t: 0.14, d: 0.22 }, { f: 1175, t: 0.28, d: 0.4 }]
+};
+
+let notifAudioCtx = null;
+let lastSoundAt = 0;
+
+function getNotifAudioCtx() {
+    if (!notifAudioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return null;
+        notifAudioCtx = new AC();
+    }
+    if (notifAudioCtx.state === 'suspended') notifAudioCtx.resume().catch(() => { });
+    return notifAudioCtx;
+}
+
+// Los navegadores solo dejan sonar audio tras un gesto del usuario: se "desbloquea" en el primero.
+['click', 'touchstart', 'keydown'].forEach(ev =>
+    document.addEventListener(ev, () => getNotifAudioCtx(), { once: true, passive: true }));
+
+function playTone(ctx, { f, t, d, type = 'sine' }, vol) {
+    const start = ctx.currentTime + t;
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(f, start);
+    g.gain.setValueAtTime(0.0001, start);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, vol * 0.4), start + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, start + d);
+    o.connect(g);
+    g.connect(ctx.destination);
+    o.start(start);
+    o.stop(start + d + 0.05);
+}
+
+function playNotificationSound(force = false) {
+    if (soundPrefs.sound === 'off' || soundPrefs.volume <= 0) return;
+    const now = Date.now();
+    if (!force && now - lastSoundAt < 800) return; // evita ráfagas
+    lastSoundAt = now;
+    const ctx = getNotifAudioCtx();
+    const def = SOUND_DEFS[soundPrefs.sound];
+    if (!ctx || !def) return;
+    def.forEach(tone => playTone(ctx, tone, soundPrefs.volume));
+}
+
+function saveSoundPrefs() {
+    try { localStorage.setItem(SOUND_PREFS_KEY, JSON.stringify(soundPrefs)); } catch (e) { }
+}
+
+(function initSoundSettings() {
+    const btn = document.getElementById('btn-sound-settings');
+    const menu = document.getElementById('sound-settings-menu');
+    const vol = document.getElementById('notif-volume');
+    const testBtn = document.getElementById('btn-test-sound');
+    if (!btn || !menu) return;
+
+    const radios = menu.querySelectorAll('input[name="notif-sound"]');
+    radios.forEach(r => { r.checked = (r.value === soundPrefs.sound); });
+    if (vol) vol.value = Math.round(soundPrefs.volume * 100);
+    btn.classList.toggle('fa-bell-slash', soundPrefs.sound === 'off');
+    btn.classList.toggle('fa-bell', soundPrefs.sound !== 'off');
+
+    btn.addEventListener('click', (e) => { e.stopPropagation(); menu.classList.toggle('active'); });
+    document.addEventListener('click', (e) => {
+        if (!menu.contains(e.target) && e.target !== btn) menu.classList.remove('active');
+    });
+
+    radios.forEach(r => r.addEventListener('change', () => {
+        soundPrefs.sound = r.value;
+        saveSoundPrefs();
+        btn.classList.toggle('fa-bell-slash', soundPrefs.sound === 'off');
+        btn.classList.toggle('fa-bell', soundPrefs.sound !== 'off');
+        playNotificationSound(true); // vista previa al elegir
+    }));
+    if (vol) {
+        vol.addEventListener('input', () => { soundPrefs.volume = Number(vol.value) / 100; saveSoundPrefs(); });
+        vol.addEventListener('change', () => playNotificationSound(true));
+    }
+    if (testBtn) testBtn.addEventListener('click', () => playNotificationSound(true));
+})();
+
+
+// ─── Notas de voz en Firestore (sin Storage) ───────────────────────────────
+// Cada audio se guarda en su propio documento de la colección "audios". El mensaje
+// solo lleva el id, así que el historial del chat no descarga audios hasta que se pulsa "Escuchar".
+async function sendAudioNote(blob) {
+    if (!activeChatUser || !auth.currentUser) return;
+    const target = activeChatUser;
+
+    let dataUrl;
+    try {
+        dataUrl = await new Promise((resolve, reject) => {
+            const fr = new FileReader();
+            fr.onload = () => resolve(fr.result);
+            fr.onerror = () => reject(fr.error || new Error('lectura'));
+            fr.readAsDataURL(blob);
+        });
+    } catch (e) {
+        console.error("Error leyendo audio:", e);
+        alert("No se pudo preparar la nota de voz.");
+        return;
+    }
+
+    if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:audio/') || dataUrl.length > 700000) {
+        alert("⚠️ Audio demasiado largo. Máximo 30 segundos.");
+        return;
+    }
+    if (!activeChatUser || activeChatUser.uid !== target.uid) {
+        alert("Cambiaste de chat mientras se preparaba el audio. Vuelve a grabarlo.");
+        return;
+    }
+
+    const audioDoc = {
+        senderId: auth.currentUser.uid,
+        data: dataUrl,
+        createdAt: firebase.firestore.FieldValue.serverTimestamp()
+    };
+    if (target.isGroup) audioDoc.groupId = target.uid; else audioDoc.receiverId = target.uid;
+
+    try {
+        const ref = await db.collection("audios").add(audioDoc);
+        await sendMessage('🎤 Nota de voz', 'audio', false, { audioId: ref.id });
+    } catch (e) {
+        console.error("Error enviando nota de voz:", e);
+        alert("No se pudo enviar la nota de voz." + (e.code === 'permission-denied' ? "\n(Faltan las reglas nuevas de Firestore para 'audios'.)" : ""));
+    }
+}
+
+// Un único reproductor fuera del DOM: la reproducción no se corta cuando el chat se repinta
+const voicePlayer = new Audio();
+let currentPlayingAudioId = null;
+const audioCache = new Map();
+
+function refreshVoiceButtons() {
+    document.querySelectorAll('.voice-play-btn').forEach(b => {
+        const playing = b.dataset.audioId === currentPlayingAudioId && !voicePlayer.paused && !voicePlayer.ended;
+        b.classList.toggle('playing', playing);
+        b.innerHTML = playing ? '<i class="fas fa-pause"></i> Pausar' : '<i class="fas fa-play"></i> Escuchar nota de voz';
+    });
+}
+['play', 'pause', 'ended'].forEach(evName => voicePlayer.addEventListener(evName, refreshVoiceButtons));
+
+async function loadAndPlayAudio(audioId, btn) {
+    if (currentPlayingAudioId === audioId && !voicePlayer.paused) { voicePlayer.pause(); return; }
+    try {
+        let data = audioCache.get(audioId);
+        if (!data) {
+            btn.disabled = true;
+            btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Cargando...';
+            const snap = await db.collection("audios").doc(audioId).get();
+            data = snap.exists ? snap.data().data : null;
+            if (typeof data !== 'string' || !data.startsWith('data:audio/')) throw new Error('Audio no válido');
+            audioCache.set(audioId, data);
+            if (audioCache.size > 10) audioCache.delete(audioCache.keys().next().value);
+        }
+        if (currentPlayingAudioId !== audioId) voicePlayer.src = data;
+        currentPlayingAudioId = audioId;
+        await voicePlayer.play();
+    } catch (e) {
+        console.error("Error reproduciendo audio:", e);
+        alert("No se pudo reproducir la nota de voz.");
+    } finally {
+        btn.disabled = false;
+        refreshVoiceButtons();
+    }
+}
+
+// Los adjuntos (imágenes/archivos) necesitaban Storage: se oculta el clip
+if (attachBtn) attachBtn.style.display = 'none';
+
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+// v3.4.11 · Ojo de contraseña · Atajo de administrador
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ─── Ojo para ver la contraseña en el login ────────────────────────────────
+function setPasswordVisible(visible) {
+    const input = document.getElementById('password');
+    const btn = document.getElementById('toggle-password');
+    if (!input || !btn) return;
+    input.type = visible ? 'text' : 'password';
+    const icon = btn.querySelector('i');
+    if (icon) {
+        icon.classList.toggle('fa-eye', !visible);
+        icon.classList.toggle('fa-eye-slash', visible);
+    }
+    const label = visible ? 'Ocultar contraseña' : 'Mostrar contraseña';
+    btn.setAttribute('aria-label', label);
+    btn.title = label;
+}
+
+(function initPasswordToggle() {
+    const input = document.getElementById('password');
+    const btn = document.getElementById('toggle-password');
+    if (!input || !btn) return;
+    // mousedown+preventDefault: pulsar el ojo no le quita el foco al campo
+    btn.addEventListener('mousedown', (e) => e.preventDefault());
+    btn.addEventListener('click', () => {
+        const willShow = input.type === 'password';
+        const pos = input.selectionStart;
+        setPasswordVisible(willShow);
+        input.focus();
+        try { input.setSelectionRange(pos, pos); } catch (e) { /* algunos navegadores no lo permiten */ }
+    });
+})();
+
+// ─── Atajo Ctrl+Mayús+H: abrir/cerrar el panel de administración ───────────
+// Solo funciona dentro del chat y solo para admin / super_admin.
+// En Mac se usa Cmd+Mayús+H.
+document.addEventListener('keydown', (e) => {
+    if (!(e.ctrlKey || e.metaKey) || !e.shiftKey || e.altKey) return;
+    if (e.code !== 'KeyH' && String(e.key).toLowerCase() !== 'h') return;
+    if (!currentUserData || !(currentUserData.role === 'admin' || currentUserData.role === 'super_admin')) return;
+    if (!chatScreen.classList.contains('active')) return;
+    e.preventDefault();
+    if (adminModal.classList.contains('active')) adminModal.classList.remove('active');
+    else btnAdminPanel.click();
 });
