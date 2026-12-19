@@ -20,7 +20,7 @@ try {
             new firebase.appCheck.ReCaptchaV3Provider('6LdyqYMsAAAAAPjGQD-PSjuIjarpCBXO-E-sw9sW'),
             true
         );
-        console.log("ChatSEK v3.4.11 - App Check activado.");
+        console.log("ChatSEK v3.4.12 - App Check activado.");
     }
 } catch (e) {
     console.error("App Check error:", e.message);
@@ -414,7 +414,13 @@ function showBanScreen(title, message) {
 
 // --- Auth States ---
 
+// v3.4.12: al crear un usuario desde el panel, Firebase abre una sesión momentánea con la cuenta nueva.
+// Eso NO es un inicio de sesión real: antes disparaba handleUserLogin() para la cuenta recién creada,
+// que la marcaba "en línea" y le reescribía el nombre/rol. Mientras dure la creación se ignoran esos eventos.
+let isCreatingUser = false;
+
 auth.onAuthStateChanged(async (user) => {
+    if (isCreatingUser) return;
     if (user) {
         await handleUserLogin(user);
     } else {
@@ -436,6 +442,12 @@ async function generateUniquePhoneNumber() {
 }
 
 async function handleUserLogin(user) {
+    // Si se vuelve a entrar (p. ej. tras crear un usuario) se cierran antes las suscripciones anteriores
+    if (unsubscribeMessages) unsubscribeMessages();
+    if (unsubscribeUsers) unsubscribeUsers();
+    if (unsubscribeGroups) unsubscribeGroups();
+    groupsListenerActive = false;
+
     const userDocRef = db.collection("users").doc(user.uid);
     const doc = await userDocRef.get();
 
@@ -479,13 +491,7 @@ async function handleUserLogin(user) {
     showChatScreen();
     startIdleMonitoring();
     requestNotificationPermission();
-
-    // Update lastSeen every 10 minutes while active
-    setInterval(() => {
-        if (auth.currentUser && document.visibilityState === 'visible') {
-            updateUserStatus("online");
-        }
-    }, 10 * 60 * 1000);
+    presenceHeartbeat(); // el latido periódico (más abajo) mantiene el "en línea" mientras se ve el chat
 }
 
 // --- Inactivity Logic ---
@@ -552,6 +558,35 @@ btnIdleConfirm.addEventListener('click', () => {
 });
 
 // --- Presence System ---
+// v3.4.12: "en línea" = tiene el chat abierto y a la vista AHORA. Quien cierra la pestaña o el navegador
+// no siempre llega a avisar, así que además de status === 'online' se exige un "latido" reciente.
+const PRESENCE_HEARTBEAT_MS = 60 * 1000;   // cada minuto mientras se ve el chat
+const ONLINE_STALE_MS = 3 * 60 * 1000;     // sin latido en 3 min => se considera desconectado
+
+function isUserOnline(u) {
+    if (!u || u.status !== 'online' || !u.lastSeen) return false;
+    const ms = typeof u.lastSeen.toMillis === 'function' ? u.lastSeen.toMillis()
+        : (typeof u.lastSeen.toDate === 'function' ? u.lastSeen.toDate().getTime() : new Date(u.lastSeen).getTime());
+    if (!isFinite(ms)) return false;
+    return (Date.now() - ms) < ONLINE_STALE_MS;
+}
+
+function presenceHeartbeat() {
+    if (!auth.currentUser || isUserBanned) return;
+    if (!chatScreen.classList.contains('active')) return;          // en la pantalla de login no se está "en línea"
+    if (document.visibilityState !== 'visible') return;           // pestaña oculta
+    if (idleModal.classList.contains('active')) return;           // aviso de inactividad en pantalla
+    updateUserStatus("online");
+}
+setInterval(presenceHeartbeat, PRESENCE_HEARTBEAT_MS);
+
+// El "hace X" / "en línea" se recalcula solo, aunque nadie escriba nada
+setInterval(() => {
+    if (!auth.currentUser || !chatScreen.classList.contains('active')) return;
+    updateHeaderStatus();
+    const f = document.getElementById('contact-search-input');
+    renderContacts(f ? f.value.toLowerCase() : '');
+}, 30 * 1000);
 
 async function updateUserStatus(status) {
     if (!auth.currentUser) return;
@@ -570,14 +605,19 @@ async function updateUserStatus(status) {
 // Handle Page Visibility (Online/Away)
 document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
-        updateUserStatus("online");
+        presenceHeartbeat();
     } else {
         // We set to offline or away when tab is hidden to be more accurate
         updateUserStatus("offline");
     }
 });
 
-// Handle Window Close
+// Handle Window Close (pagehide también cubre el móvil al cerrar o cambiar de app)
+window.addEventListener('pagehide', () => {
+    if (auth.currentUser) {
+        db.collection("users").doc(auth.currentUser.uid).update({ status: "offline" }).catch(() => { });
+    }
+});
 window.addEventListener('beforeunload', (event) => {
     if (auth.currentUser) {
         // Use a synchronous-ish update or navigator.sendBeacon if needed,
@@ -958,12 +998,14 @@ adminCreateForm.addEventListener('submit', async (e) => {
             // V9 FIX: Use the primary auth instance. Save admin credentials
             // to restore the session after creating the new user account.
             const adminEmail = auth.currentUser.email;
+            const adminUid = auth.currentUser.uid;
             const adminPasswordInput = prompt(
                 `Para crear el usuario "${email}", introduce tu contraseña de administrador para restaurar tu sesión:`
             );
             if (!adminPasswordInput) return;
 
             // Create the new user (this signs us out of the admin session)
+            isCreatingUser = true; // ignora la sesión momentánea de la cuenta nueva (ver onAuthStateChanged)
             const cred = await auth.createUserWithEmailAndPassword(email, password);
             const newUid = cred.user.uid;
 
@@ -980,12 +1022,20 @@ adminCreateForm.addEventListener('submit', async (e) => {
 
             // Sign out the newly created user and restore the admin session
             await auth.signOut();
+            isCreatingUser = false;
             await auth.signInWithEmailAndPassword(adminEmail, adminPasswordInput);
             alert("Usuario registrado: " + email);
         }
         resetAdminForm();
     } catch (err) {
         console.error("Error completo en Admin Panel:", err);
+        // Si algo falla a medias no se debe quedar la sesión de la cuenta nueva abierta con la pantalla del admin
+        isCreatingUser = false;
+        if (auth.currentUser && typeof editingUserId !== 'undefined' && !editingUserId) {
+            try {
+                if (auth.currentUser.uid !== (currentUserData && currentUserData.uid)) await auth.signOut();
+            } catch (e2) { /* nada más que hacer */ }
+        }
         if (err.code === 'auth/too-many-requests') {
             alert("⚠️ BLOQUEO TEMPORAL DE FIREBASE:\nHas realizado demasiadas solicitudes de creación de usuario seguidas.\n\nPor seguridad, Firebase ha bloqueado tu IP unos minutos. Espera 5-10 minutos e inténtalo de nuevo, o prueba a cambiar de red (datos móviles).");
         } else {
@@ -1074,7 +1124,7 @@ function updateHeaderStatus() {
         return;
     }
 
-    if (activeChatUser.status === "online") {
+    if (isUserOnline(activeChatUser)) {
         chatStatus.innerHTML = `<span class="status-dot"></span> en línea`;
         chatStatus.classList.add('online');
     } else {
@@ -1212,15 +1262,15 @@ function setupMessagesListener() {
             mergeAndRender();
             return;
         }
-        // Firestore 'in' supports up to 30 values per query
-        for (let i = 0; i < myGroupIds.length; i += 30) {
-            const chunk = myGroupIds.slice(i, i + 30);
+        // Una consulta por grupo con "==": así las reglas de Firestore pueden comprobar que eres miembro
+        // de ESE grupo (con "in" no pueden demostrarlo y rechazarían la consulta entera).
+        myGroupIds.forEach(gid => {
             const unsub = db.collection("messages")
-                .where("groupId", "in", chunk)
+                .where("groupId", "==", gid)
                 .onSnapshot(snap => processSnapshot(snap, groupMsgs),
-                    err => console.error("Error en listener (grupos):", err));
+                    err => console.error("Error en listener (grupo " + gid + "):", err));
             groupUnsubs.push(unsub);
-        }
+        });
     }
     resubscribeGroupMessages();
 
@@ -1408,7 +1458,7 @@ function renderContacts(filter = '') {
             `https://ui-avatars.com/api/?name=${encodeURIComponent(entity.name)}&background=6366f1&color=fff` :
             getAvatarUrl(entity, 'random', 100);
 
-        const indicator = (!isGroup && entity.status === "online") ? '<div class="online-indicator"></div>' : '';
+        const indicator = (!isGroup && isUserOnline(entity)) ? '<div class="online-indicator"></div>' : '';
         const roleClass = `role-${entity.role}`;
         const entityDisplayName = escapeHtml(isGroup ? entity.name : getDisplayName(entity));
         const safeRole = escapeHtml(entity.role || '');
@@ -1419,7 +1469,7 @@ function renderContacts(filter = '') {
 
         let contactStatusHtml = '';
         if (!isGroup) {
-            if (entity.status === 'online') {
+            if (isUserOnline(entity)) {
                 contactStatusHtml = `<span class="contact-status online-text">en línea</span>`;
             } else if (entity.lastSeen) {
                 const d = entity.lastSeen.toDate ? entity.lastSeen.toDate() : new Date(entity.lastSeen);
@@ -2903,11 +2953,10 @@ function setPasswordVisible(visible) {
     const btn = document.getElementById('toggle-password');
     if (!input || !btn) return;
     input.type = visible ? 'text' : 'password';
-    const icon = btn.querySelector('i');
-    if (icon) {
-        icon.classList.toggle('fa-eye', !visible);
-        icon.classList.toggle('fa-eye-slash', visible);
-    }
+    const open = btn.querySelector('.eye-open');
+    const closed = btn.querySelector('.eye-closed');
+    if (open) open.hidden = visible;
+    if (closed) closed.hidden = !visible;
     const label = visible ? 'Ocultar contraseña' : 'Mostrar contraseña';
     btn.setAttribute('aria-label', label);
     btn.title = label;
