@@ -20,7 +20,7 @@ try {
             new firebase.appCheck.ReCaptchaV3Provider('6LdyqYMsAAAAAPjGQD-PSjuIjarpCBXO-E-sw9sW'),
             true
         );
-        console.log("ChatSEK v3.4.12 - App Check activado.");
+        console.log("ChatSEK v3.4.13 - App Check activado.");
     }
 } catch (e) {
     console.error("App Check error:", e.message);
@@ -414,7 +414,7 @@ function showBanScreen(title, message) {
 
 // --- Auth States ---
 
-// v3.4.12: al crear un usuario desde el panel, Firebase abre una sesión momentánea con la cuenta nueva.
+// v3.4.13: al crear un usuario desde el panel, Firebase abre una sesión momentánea con la cuenta nueva.
 // Eso NO es un inicio de sesión real: antes disparaba handleUserLogin() para la cuenta recién creada,
 // que la marcaba "en línea" y le reescribía el nombre/rol. Mientras dure la creación se ignoran esos eventos.
 let isCreatingUser = false;
@@ -558,7 +558,7 @@ btnIdleConfirm.addEventListener('click', () => {
 });
 
 // --- Presence System ---
-// v3.4.12: "en línea" = tiene el chat abierto y a la vista AHORA. Quien cierra la pestaña o el navegador
+// v3.4.13: "en línea" = tiene el chat abierto y a la vista AHORA. Quien cierra la pestaña o el navegador
 // no siempre llega a avisar, así que además de status === 'online' se exige un "latido" reciente.
 const PRESENCE_HEARTBEAT_MS = 60 * 1000;   // cada minuto mientras se ve el chat
 const ONLINE_STALE_MS = 3 * 60 * 1000;     // sin latido en 3 min => se considera desconectado
@@ -1380,6 +1380,10 @@ async function sendPasswordReset(email) {
     }
 }
 
+// El icono de cerrar sesion es una imagen: Enter/Espacio tambien lo activan (teclado)
+btnLogout.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); btnLogout.click(); }
+});
 btnLogout.addEventListener('click', async () => {
     await updateUserStatus("offline");
     auth.signOut();
