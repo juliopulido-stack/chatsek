@@ -1116,7 +1116,7 @@ body {
 }
 
 .chat-input-area {
-    height: 62px;
+    min-height: 62px;
     background-color: var(--bg-panel);
     padding: 10px 16px;
     display: flex;
@@ -1277,6 +1277,25 @@ body {
     color: var(--text-primary);
     font-size: 15px;
     outline: none;
+}
+
+/* v3.4.11: el campo de mensaje es un textarea que crece (Mayús+Enter = nueva línea) */
+.input-container textarea {
+    display: block;
+    width: 100%;
+    background: transparent;
+    border: none;
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 15px;
+    line-height: 20px;
+    height: 20px;
+    max-height: 120px;
+    resize: none;
+    overflow-y: hidden;
+    outline: none;
+    padding: 0;
+    margin: 0;
 }
 
 /* --- Voice Recording UI --- */
@@ -1940,95 +1959,389 @@ body {
 /* --- WhatsApp Features (v2.17) --- */
 .emoji-picker {
     position: absolute;
-    bottom: 70px;
-    left: 10px;
+    bottom: 80px;
+    left: 20px;
     background: var(--bg-panel);
     border: 1px solid var(--border-color);
-    border-radius: 14px;
-    padding: 0;
-    box-shadow: 0 8px 30px rgba(0,0,0,0.25);
-    z-index: 2000;
-    width: 340px;
-    max-height: 420px;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-}
-
-.emoji-search-bar {
-    padding: 10px 10px 6px;
-    border-bottom: 1px solid var(--border-color);
-}
-
-.emoji-search-input {
-    width: 100%;
-    padding: 7px 12px;
-    border-radius: 20px;
-    border: 1px solid var(--border-color);
-    background: var(--bg-input);
-    color: var(--text-primary);
-    font-size: 13px;
-    outline: none;
-    box-sizing: border-box;
-}
-
-.emoji-search-input:focus { border-color: var(--primary); }
-
-.emoji-tabs {
-    display: flex;
-    justify-content: space-around;
-    padding: 6px 4px;
-    border-bottom: 1px solid var(--border-color);
-    background: var(--bg-sidebar);
-    flex-shrink: 0;
-}
-
-.emoji-tab {
-    font-size: 18px;
-    cursor: pointer;
-    padding: 4px 6px;
-    border-radius: 8px;
-    transition: background 0.15s;
-    opacity: 0.6;
-}
-
-.emoji-tab:hover { background: var(--bg-hover); opacity: 1; }
-.emoji-tab.active { background: var(--primary); opacity: 1; }
-
-.emoji-cat-label {
-    font-size: 11px;
-    color: var(--text-secondary);
-    padding: 5px 12px 2px;
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
-    font-weight: 600;
-    flex-shrink: 0;
-}
-
-.emoji-grid {
+    border-radius: 12px;
+    padding: 10px;
     display: grid;
-    grid-template-columns: repeat(8, 1fr);
-    gap: 2px;
-    padding: 6px 8px 10px;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 8px;
+    box-shadow: 0 5px 20px rgba(0, 0, 0, 0.3);
+    z-index: 1000;
+    width: 250px;
+    max-height: 200px;
     overflow-y: auto;
-    flex: 1;
 }
 
 .emoji-item {
-    font-size: 22px;
+    font-size: 20px;
     cursor: pointer;
     text-align: center;
-    padding: 4px;
-    border-radius: 8px;
-    transition: background 0.15s, transform 0.1s;
-    line-height: 1.3;
+    padding: 5px;
+    border-radius: 6px;
+    transition: background 0.2s;
 }
 
 .emoji-item:hover {
     background: var(--bg-hover);
-    transform: scale(1.2);
 }
 
 #chat-input-area {
     position: relative;
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+   NUEVAS FUNCIONES v3.4.9
+   ══════════════════════════════════════════════════════════════════════ */
+
+/* --- 1. Indicador de escritura --- */
+.typing-inline {
+    color: var(--primary);
+    font-style: italic;
+}
+
+.typing-dots {
+    display: inline-flex;
+    gap: 2px;
+    margin-left: 3px;
+    vertical-align: middle;
+}
+
+.typing-dots span {
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background-color: var(--primary);
+    animation: typingBounce 1.2s infinite ease-in-out;
+}
+
+.typing-dots span:nth-child(2) { animation-delay: 0.15s; }
+.typing-dots span:nth-child(3) { animation-delay: 0.3s; }
+
+@keyframes typingBounce {
+    0%, 60%, 100% { transform: translateY(0); opacity: 0.5; }
+    30% { transform: translateY(-3px); opacity: 1; }
+}
+
+/* --- 2. Ticks de lectura --- */
+.msg-ticks {
+    font-size: 11px;
+    margin-left: 4px;
+    letter-spacing: -2px;
+    display: inline-block;
+    color: rgba(255, 255, 255, 0.75);
+}
+
+.msg-ticks.read {
+    color: #34c7ff;
+}
+
+/* --- 3. Reacciones --- */
+.message.has-reactions {
+    margin-bottom: 14px;
+}
+
+.message-reactions {
+    position: absolute;
+    bottom: -13px;
+    display: flex;
+    gap: 3px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
+    padding: 1px 6px;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+    font-size: 12px;
+    line-height: 18px;
+    z-index: 3;
+    color: var(--text-primary);
+}
+
+.message.sent .message-reactions { right: 8px; }
+.message.received .message-reactions { left: 8px; }
+
+.message-reactions .reaction-count {
+    font-size: 11px;
+    color: var(--text-secondary);
+}
+
+.message-reactions .mine {
+    font-weight: 700;
+}
+
+.reaction-picker {
+    position: absolute;
+    bottom: 100%;
+    margin-bottom: 6px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-color);
+    border-radius: 24px;
+    padding: 6px 10px;
+    display: flex;
+    gap: 8px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+    z-index: 60;
+    animation: fadeIn 0.15s ease;
+}
+
+.message.sent .reaction-picker { right: 0; }
+.message.received .reaction-picker { left: 0; }
+
+.reaction-picker span {
+    font-size: 21px;
+    cursor: pointer;
+    transition: transform 0.15s;
+    line-height: 1;
+    user-select: none;
+}
+
+.reaction-picker span:hover { transform: scale(1.3); }
+.reaction-picker span.selected { transform: scale(1.25); filter: drop-shadow(0 0 3px var(--primary)); }
+
+.message { -webkit-touch-callout: none; }
+
+/* --- 4. Foto de perfil --- */
+.avatar-preview-large {
+    width: 96px;
+    height: 96px;
+    border-radius: 50%;
+    object-fit: cover;
+    display: block;
+    margin: 0 auto 12px auto;
+    border: 3px solid var(--primary);
+}
+
+.avatar-actions {
+    display: flex;
+    gap: 8px;
+    justify-content: center;
+    margin-bottom: 16px;
+}
+
+.avatar-actions button {
+    background: var(--input-bg);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 13px;
+    cursor: pointer;
+}
+
+.avatar-actions button:hover { background: var(--bg-hover); }
+.avatar-actions button:disabled { opacity: 0.5; cursor: wait; }
+
+#my-profile-img,
+.contact-item img,
+#active-contact-img {
+    object-fit: cover;
+}
+
+/* --- 5. Editado visible en mensajes recibidos --- */
+.message.received .edited-tag {
+    color: var(--text-secondary);
+}
+
+/* --- 6. Buscar dentro de un chat --- */
+.chat-search-bar {
+    display: none;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    background: var(--bg-panel);
+    border-bottom: 1px solid var(--border-color);
+}
+
+.chat-search-bar.active { display: flex; }
+
+.chat-search-bar input {
+    flex: 1;
+    min-width: 0;
+    border: 1px solid var(--border-color);
+    background: var(--input-bg);
+    color: var(--text-primary);
+    padding: 8px 12px;
+    border-radius: 8px;
+    font-size: 14px;
+    outline: none;
+}
+
+.chat-search-bar input:focus { border-color: var(--primary); }
+
+.chat-search-bar i {
+    cursor: pointer;
+    color: var(--text-secondary);
+    padding: 7px;
+    border-radius: 6px;
+}
+
+.chat-search-bar i:hover {
+    background: var(--bg-hover);
+    color: var(--primary);
+}
+
+.chat-search-count {
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    min-width: 44px;
+    text-align: center;
+}
+
+.message.search-match {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
+.message.search-match-current {
+    outline: 2px solid #f59e0b;
+    box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.25);
+}
+
+#btn-chat-search { cursor: pointer; }
+
+/* --- 7. Modo oscuro --- */
+[data-theme="dark"] {
+    --bg-color: #0b1220;
+    --bg-panel: #111827;
+    --bg-hover: #1f2937;
+    --primary: #3b9eff;
+    --primary-dark: #2563eb;
+    --text-primary: #e5e7eb;
+    --text-secondary: #94a3b8;
+    --border-color: #243044;
+    --msg-in: #1e293b;
+    --msg-out: #2563eb;
+    --msg-text: #ffffff;
+    --input-bg: #1a2332;
+    --app-bg: #060a13;
+}
+
+[data-theme="dark"] #login-screen {
+    background: linear-gradient(135deg, #060a13 0%, #0b1220 100%);
+}
+
+[data-theme="dark"] .reply-preview {
+    background-color: rgba(59, 158, 255, 0.15);
+}
+
+.header-actions { position: relative; }
+
+.header-actions .theme-toggle-btn,
+.header-actions .sound-btn {
+    cursor: pointer;
+}
+
+/* --- 8. Sonidos de notificación --- */
+.sound-settings-menu {
+    position: absolute;
+    top: 36px;
+    right: 0;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3);
+    padding: 10px;
+    display: none;
+    flex-direction: column;
+    gap: 4px;
+    z-index: 200;
+    min-width: 210px;
+    color: var(--text-primary);
+}
+
+.sound-settings-menu.active { display: flex; }
+
+.sound-settings-menu .sound-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    padding: 2px 6px 4px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.sound-settings-menu label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    cursor: pointer;
+    padding: 5px 6px;
+    border-radius: 6px;
+}
+
+.sound-settings-menu label:hover { background: var(--bg-hover); }
+
+.sound-settings-menu input[type="range"] {
+    width: 100%;
+    accent-color: var(--primary);
+}
+
+.sound-settings-menu hr {
+    border: none;
+    border-top: 1px solid var(--border-color);
+    margin: 4px 0;
+}
+
+/* --- Notas de voz bajo demanda (v3.4.10) --- */
+.voice-play-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    background: rgba(255, 255, 255, 0.18);
+    color: inherit;
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    border-radius: 18px;
+    padding: 8px 14px;
+    font-size: 13.5px;
+    cursor: pointer;
+}
+
+.message.received .voice-play-btn {
+    background: var(--input-bg);
+    border-color: var(--border-color);
+    color: var(--text-primary);
+}
+
+.voice-play-btn.playing { box-shadow: 0 0 0 2px var(--primary); }
+.voice-play-btn:disabled { opacity: 0.7; cursor: wait; }
+
+
+/* --- Ojo para ver la contraseña en el login (v3.4.11) --- */
+.input-group.has-toggle input {
+    padding-right: 48px;
+}
+
+.input-group .password-toggle {
+    position: absolute;
+    right: 6px;
+    background: none;
+    border: none;
+    cursor: pointer;
+    padding: 9px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+    border-radius: 8px;
+}
+
+.input-group .password-toggle i {
+    position: static;
+    font-size: 16px;
+    color: inherit;
+}
+
+.input-group .password-toggle:hover,
+.input-group .password-toggle:focus-visible {
+    color: var(--primary);
+}
+
+/* Edge dibuja su propio ojo en los campos de contraseña: se oculta para no duplicarlo */
+input[type="password"]::-ms-reveal,
+input[type="password"]::-ms-clear {
+    display: none;
 }
