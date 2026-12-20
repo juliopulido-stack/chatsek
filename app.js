@@ -20,7 +20,7 @@ try {
             new firebase.appCheck.ReCaptchaV3Provider('6LdyqYMsAAAAAPjGQD-PSjuIjarpCBXO-E-sw9sW'),
             true
         );
-        console.log("ChatSEK v3.4.15 - App Check activado.");
+        console.log("ChatSEK v3.4.16 - App Check activado.");
     }
 } catch (e) {
     console.error("App Check error:", e.message);
@@ -500,6 +500,7 @@ async function handleUserLogin(user) {
     startIdleMonitoring();
     requestNotificationPermission();
     presenceHeartbeat(); // el latido periódico (más abajo) mantiene el "en línea" mientras se ve el chat
+    startParentalWatch(); // v3.4.16: control parental (tiempo y horario) si el SuperAdmin lo ha activado
 }
 
 // --- Inactivity Logic ---
@@ -585,6 +586,7 @@ function presenceHeartbeat() {
     if (document.visibilityState !== 'visible') return;           // pestaña oculta
     if (idleModal.classList.contains('active')) return;           // aviso de inactividad en pantalla
     updateUserStatus("online");
+    trackUsage();                                                 // v3.4.16: suma el tiempo de uso del día
 }
 setInterval(presenceHeartbeat, PRESENCE_HEARTBEAT_MS);
 
@@ -644,6 +646,8 @@ function showLoginScreen() {
     if (unsubscribeUsers) unsubscribeUsers();
     if (unsubscribeGroups) unsubscribeGroups();
     groupsListenerActive = false;
+    stopParentalWatch();
+    lastUsageTick = 0;
     setPasswordVisible(false); // la contraseña vuelve a ocultarse al cerrar sesión
     chatScreen.classList.remove('active');
     loginScreen.classList.add('active');
@@ -836,6 +840,7 @@ btnAdminPanel.addEventListener('click', () => {
     adminModal.classList.add('active');
     resetAdminForm();
     renderAdminUserList();
+    prepareAdminTabs();
 });
 
 closeAdminModal.addEventListener('click', () => adminModal.classList.remove('active'));
@@ -1713,6 +1718,9 @@ function renderMessages() {
                 const legacyAudio = el.querySelector('audio');
                 if (legacyAudio && safeAudioUrl) legacyAudio.src = safeAudioUrl;
             }
+        } else if (msg.type === 'poll' && msg.poll && Array.isArray(msg.poll.options)) {
+            el.innerHTML = `${replyHtml}${senderName}<div class="poll-box"><div class="poll-q"></div><div class="poll-opts"></div><div class="poll-total"></div></div><span class="time">${msg.time}</span>${optionsHtml}`;
+            buildPollBox(el.querySelector('.poll-box'), msg);
         } else if (msg.type === 'image') {
            const safeImgUrl = msg.text.startsWith('https://') ? msg.text : '';
            el.innerHTML = `${replyHtml}${senderName}<img src="${escapeHtml(safeImgUrl)}" style="max-width:100%; border-radius:10px; cursor:pointer;" onclick="window.open('${escapeHtml(safeImgUrl)}', '_blank')"><span class="time">${msg.time}</span>${optionsHtml}`;
@@ -1729,7 +1737,8 @@ function renderMessages() {
             } else {
                 if (isEmojiOnly(msg.text)) el.classList.add('emoji-only');
                 const safeText = escapeHtml(msg.text).replace(/\r?\n/g, '<br>');
-                el.innerHTML = `${replyHtml}${senderName}${safeText}${editedHtml}<span class="time">${msg.time}</span>${optionsHtml}`;
+                const fwdHtml = msg.forwarded === true ? '<div class="fwd-tag"><i class="fas fa-share"></i> Reenviado</div>' : '';
+                el.innerHTML = `${replyHtml}${senderName}${fwdHtml}${safeText}${editedHtml}<span class="time">${msg.time}</span>${optionsHtml}`;
             }
         }
         
@@ -1741,6 +1750,7 @@ function renderMessages() {
 
         chatMessages.appendChild(el);
     });
+    checkConfetti(messagesToShow);
     if (chatChanged || nearBottom) {
         setTimeout(() => { chatMessages.scrollTop = chatMessages.scrollHeight; }, 50);
     } else {
@@ -1782,7 +1792,7 @@ messageInput.addEventListener('input', () => {
 
 async function sendMessage(overrideText = null, type = 'text', audioOnly = false, extra = null) {
     const text = overrideText || messageInput.value.trim();
-    if (!text || !activeChatUser) return;
+    if (!text || !activeChatUser || parentalLocked) return;
 
     // Profanity Check (sólo para texto)
     if (type === 'text' && hasProfanity(text)) {
@@ -2141,6 +2151,7 @@ function openChatWith(entity) {
     chatInputArea.style.display = 'flex';
 
     updateHeaderStatus();
+    updatePollButton();
     renderMessages();
     markMessagesAsRead(entity);
 
@@ -2572,6 +2583,12 @@ function showReactionPicker(el, msg) {
         rp.className = 'picker-action'; rp.textContent = '↩️'; rp.title = 'Responder';
         rp.addEventListener('click', (e) => { e.stopPropagation(); closeReactionPickers(); startReplyTo(msg); });
         picker.appendChild(rp);
+        if (msg.type === 'text') {
+            const fp = document.createElement('span');
+            fp.className = 'picker-action'; fp.textContent = '➡️'; fp.title = 'Reenviar';
+            fp.addEventListener('click', (e) => { e.stopPropagation(); closeReactionPickers(); openForwardModal(msg); });
+            picker.appendChild(fp);
+        }
         if (activeChatUser && activeChatUser.isGroup && canPinInActiveGroup() && msg.type === 'text' && !msg.sticker) {
             const pp = document.createElement('span');
             pp.className = 'picker-action'; pp.textContent = '📌'; pp.title = 'Fijar mensaje';
@@ -3135,6 +3152,7 @@ function replyPreviewText(msg) {
     if (msg.type === 'call') return '📞 Llamada';
     if (msg.type === 'image') return '🖼️ Imagen';
     if (msg.type === 'file') return '📎 Archivo';
+    if (msg.type === 'poll') return String(msg.text || '📊 Encuesta').slice(0, 200);
     return String(msg.text || '').slice(0, 200);
 }
 function startReplyTo(msg) {
@@ -3249,27 +3267,40 @@ function renderPinnedBar() {
 // ─── Fondo del chat y color de las burbujas (cada persona elige el suyo; se guarda en este dispositivo) ───
 const LOOK_KEY = 'chatsek-look';
 const BG_CHOICES = [['none', 'Normal'], ['balls', '⚽'], ['stars', '⭐'], ['clouds', '☁️'], ['hearts', '💙'], ['dots', '•••']];
+const SIZE_CHOICES = [['small', 'A', 12], ['normal', 'A', 15], ['large', 'A', 19]];
 const BUBBLE_CHOICES = [['blue', '#42A5F5'], ['green', '#2e9e5b'], ['purple', '#8559d6'], ['pink', '#e0568a'], ['orange', '#e8832a'], ['teal', '#1f9d94']];
 function loadLook() {
     try {
         const v = JSON.parse(localStorage.getItem(LOOK_KEY) || '{}');
         return {
             bg: BG_CHOICES.some(b => b[0] === v.bg) ? v.bg : 'none',
-            bubble: BUBBLE_CHOICES.some(b => b[0] === v.bubble) ? v.bubble : 'blue'
+            bubble: BUBBLE_CHOICES.some(b => b[0] === v.bubble) ? v.bubble : 'blue',
+            size: SIZE_CHOICES.some(b => b[0] === v.size) ? v.size : 'normal'
         };
-    } catch (e) { return { bg: 'none', bubble: 'blue' }; }
+    } catch (e) { return { bg: 'none', bubble: 'blue', size: 'normal' }; }
 }
 function saveLook(look) { try { localStorage.setItem(LOOK_KEY, JSON.stringify(look)); } catch (e) { /* sin almacenamiento: se aplica solo esta sesión */ } }
 function applyLook(look) {
     document.documentElement.setAttribute('data-chatbg', look.bg);
     document.documentElement.setAttribute('data-bubble', look.bubble);
+    document.documentElement.setAttribute('data-fontsize', look.size || 'normal');
+    document.querySelectorAll('#size-options button').forEach(b => b.classList.toggle('selected', b.dataset.value === (look.size || 'normal')));
     document.querySelectorAll('#bg-options button').forEach(b => b.classList.toggle('selected', b.dataset.value === look.bg));
     document.querySelectorAll('#bubble-options button').forEach(b => b.classList.toggle('selected', b.dataset.value === look.bubble));
 }
 (function setupLookSettings() {
     const bgBox = document.getElementById('bg-options');
     const buBox = document.getElementById('bubble-options');
+    const szBox = document.getElementById('size-options');
     let look = loadLook();
+    if (szBox) SIZE_CHOICES.forEach(([val, label, px]) => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.dataset.value = val; b.textContent = label; b.className = 'look-size-btn';
+        b.title = val === 'small' ? 'Letra pequeña' : (val === 'large' ? 'Letra grande' : 'Letra normal');
+        b.style.fontSize = px + 'px';
+        b.addEventListener('click', () => { look = Object.assign({}, look, { size: val }); saveLook(look); applyLook(look); });
+        szBox.appendChild(b);
+    });
     if (bgBox) BG_CHOICES.forEach(([val, label]) => {
         const b = document.createElement('button');
         b.type = 'button'; b.dataset.value = val; b.textContent = label; b.className = 'look-bg-btn';
@@ -3284,4 +3315,706 @@ function applyLook(look) {
         buBox.appendChild(b);
     });
     applyLook(look);
+})();
+
+
+// ═══════════════ v3.4.16: actividad, control parental y más ═══════════════
+
+const DAY_NAMES = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
+const MONTH_SHORT = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+
+function dateKey(d) {
+    d = d || new Date();
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+function formatDuration(sec) {
+    sec = Math.max(0, Math.round(sec));
+    if (sec === 0) return '0 min';
+    if (sec < 60) return '<1 min';
+    const m = Math.round(sec / 60), h = Math.floor(m / 60), r = m % 60;
+    if (h === 0) return m + ' min';
+    return r ? (h + ' h ' + r + ' min') : (h + ' h');
+}
+function formatLimit(min) {
+    if (typeof min !== 'number') return 'Sin límite';
+    if (min <= 0) return 'Sin tiempo';
+    return formatDuration(min * 60);
+}
+function timeToMin(hhmm) {
+    if (typeof hhmm !== 'string') return null;
+    const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm);
+    if (!m) return null;
+    const h = Number(m[1]), mi = Number(m[2]);
+    if (h > 23 || mi > 59) return null;
+    return h * 60 + mi;
+}
+function mkEl(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+}
+function getUserById(uid) {
+    if (currentUserData && currentUserData.uid === uid) return currentUserData;
+    return allUsers.find(u => u.uid === uid) || null;
+}
+function showToast(text, ms) {
+    let t = document.getElementById('app-toast');
+    if (!t) { t = document.createElement('div'); t.id = 'app-toast'; document.body.appendChild(t); }
+    t.textContent = text;
+    t.classList.add('show');
+    clearTimeout(t._hideTimer);
+    t._hideTimer = setTimeout(() => t.classList.remove('show'), ms || 3000);
+}
+
+// ─── Tiempo de uso: cada minuto con el chat a la vista se suma a la ficha del día ───
+let lastUsageTick = 0;
+let usageTodaySeconds = 0;
+let usageTodayKey = dateKey();
+
+async function trackUsage() {
+    if (!auth.currentUser || parentalLocked) { lastUsageTick = 0; return; }
+    const now = Date.now();
+    // La primera vez (o tras un hueco, p. ej. pestaña oculta) solo se marca el punto de partida
+    if (!lastUsageTick || now - lastUsageTick > 90000) { lastUsageTick = now; return; }
+    const elapsed = Math.min(Math.round((now - lastUsageTick) / 1000), 90);
+    lastUsageTick = now;
+    if (elapsed <= 0) return;
+    const key = dateKey();
+    if (key !== usageTodayKey) { usageTodayKey = key; usageTodaySeconds = 0; }
+    usageTodaySeconds += elapsed;
+    try {
+        await db.collection('usage').doc(auth.currentUser.uid + '_' + key).set({
+            uid: auth.currentUser.uid,
+            date: key,
+            seconds: firebase.firestore.FieldValue.increment(elapsed)
+        }, { merge: true });
+    } catch (e) {
+        console.warn('No se pudo guardar el tiempo de uso:', e.message);
+    }
+    checkParentalLimits();
+}
+
+// ─── Control parental: aplicación en la cuenta del niño ───
+let parentalData = null;
+let parentalLocked = false;
+let parentalTimer = null;
+let parentalWarnedKey = '';
+
+async function refreshParental() {
+    if (!auth.currentUser) return;
+    try {
+        const pd = await db.collection('parental').doc(auth.currentUser.uid).get();
+        parentalData = pd.exists ? pd.data() : null;
+    } catch (e) {
+        console.warn('No se pudo leer el control parental:', e.message);
+    }
+    checkParentalLimits();
+}
+async function startParentalWatch() {
+    stopParentalWatch();
+    if (!auth.currentUser || !currentUserData || currentUserData.role === 'super_admin') return;
+    usageTodayKey = dateKey();
+    usageTodaySeconds = 0;
+    try {
+        const ud = await db.collection('usage').doc(auth.currentUser.uid + '_' + usageTodayKey).get();
+        if (ud.exists) usageTodaySeconds = ud.data().seconds || 0;
+    } catch (e) { /* sin dato previo */ }
+    await refreshParental();
+    parentalTimer = setInterval(refreshParental, 30000);
+}
+function stopParentalWatch() {
+    clearInterval(parentalTimer);
+    parentalTimer = null;
+    parentalData = null;
+    hideParentalLock();
+}
+function checkParentalLimits() {
+    if (!auth.currentUser || !currentUserData || currentUserData.role === 'super_admin') { hideParentalLock(); return; }
+    if (!parentalData || parentalData.enabled === false) { hideParentalLock(); return; }
+    const now = new Date();
+    const key = dateKey(now);
+    if (key !== usageTodayKey) { usageTodayKey = key; usageTodaySeconds = 0; }
+    const mins = now.getHours() * 60 + now.getMinutes();
+    const from = timeToMin(parentalData.from), to = timeToMin(parentalData.to);
+    if (from !== null && to !== null && (mins < from || mins >= to)) {
+        showParentalLock('window');
+        return;
+    }
+    const limit = parentalData.limits ? parentalData.limits[String(now.getDay())] : undefined;
+    if (typeof limit === 'number') {
+        const left = limit * 60 - usageTodaySeconds;
+        if (left <= 0) { showParentalLock('time'); return; }
+        if (left <= 300 && parentalWarnedKey !== key) {
+            parentalWarnedKey = key;
+            showToast('⏳ Te quedan ' + Math.max(1, Math.ceil(left / 60)) + ' min de chat hoy', 5000);
+        }
+    }
+    hideParentalLock();
+}
+function showParentalLock(reason) {
+    parentalLocked = true;
+    lastUsageTick = 0;
+    let el = document.getElementById('parental-lock');
+    if (!el) {
+        el = document.createElement('div');
+        el.id = 'parental-lock';
+        el.innerHTML = '<div class="parental-lock-card"><div class="pl-icon"></div><h2 class="pl-title"></h2><p class="pl-text"></p>' +
+            '<button type="button" class="btn-login pl-retry">Volver a comprobar</button>' +
+            '<button type="button" class="btn-secondary pl-logout">Cerrar sesión</button></div>';
+        document.body.appendChild(el);
+        el.querySelector('.pl-retry').addEventListener('click', () => { refreshParental(); });
+        el.querySelector('.pl-logout').addEventListener('click', () => { btnLogout.click(); });
+    }
+    const icon = el.querySelector('.pl-icon'), title = el.querySelector('.pl-title'), text = el.querySelector('.pl-text');
+    if (reason === 'window') {
+        icon.textContent = '🌙';
+        title.textContent = 'Ahora no es hora de chatear';
+        text.textContent = 'Puedes usar el chat de ' + parentalData.from + ' a ' + parentalData.to + '.';
+    } else {
+        icon.textContent = '⏰';
+        title.textContent = 'Se acabó el tiempo de hoy';
+        text.textContent = 'Ya has usado todo tu tiempo de chat de hoy. ¡Mañana podrás volver!';
+    }
+    el.style.display = 'flex';
+}
+function hideParentalLock() {
+    parentalLocked = false;
+    const el = document.getElementById('parental-lock');
+    if (el) el.style.display = 'none';
+}
+
+// ─── Contraseña del control parental (se guarda solo un resumen cifrado, nunca la contraseña) ───
+function bytesToHex(b) { return Array.from(b).map(x => x.toString(16).padStart(2, '0')).join(''); }
+function hexToBytes(h) {
+    const a = new Uint8Array(h.length / 2);
+    for (let i = 0; i < a.length; i++) a[i] = parseInt(h.substr(i * 2, 2), 16);
+    return a;
+}
+async function hashParentalPassword(pw, saltHex) {
+    if (!(window.crypto && window.crypto.subtle)) throw new Error('Tu navegador no permite crear contraseñas seguras aquí.');
+    const key = await window.crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveBits']);
+    const bits = await window.crypto.subtle.deriveBits(
+        { name: 'PBKDF2', salt: hexToBytes(saltHex), iterations: 100000, hash: 'SHA-256' }, key, 256);
+    return bytesToHex(new Uint8Array(bits));
+}
+async function createParentalPassword(pw) {
+    const salt = bytesToHex(window.crypto.getRandomValues(new Uint8Array(16)));
+    const hash = await hashParentalPassword(pw, salt);
+    await db.collection('parentalSettings').doc('main').set({
+        salt: salt, hash: hash, iterations: 100000,
+        createdAt: firebase.firestore.FieldValue.serverTimestamp()
+    });
+}
+async function verifyParentalPassword(pw) {
+    const d = await db.collection('parentalSettings').doc('main').get();
+    if (!d.exists) return false;
+    const v = d.data();
+    return (await hashParentalPassword(pw, v.salt)) === v.hash;
+}
+
+// ─── Panel de administración con pestañas (la de Actividad es solo para el SuperAdmin) ───
+const activityState = { view: 'list', uid: null, timer: null, ui: null, data: null };
+
+function isSuperAdminNow() { return !!(currentUserData && currentUserData.role === 'super_admin'); }
+
+function prepareAdminTabs() {
+    const b = document.getElementById('admin-tab-activity-btn');
+    if (b) b.style.display = isSuperAdminNow() ? '' : 'none';
+    showAdminTab('users');
+}
+function showAdminTab(tab) {
+    if (tab === 'activity' && !isSuperAdminNow()) tab = 'users';
+    document.querySelectorAll('#admin-tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+    document.getElementById('admin-tab-users').style.display = tab === 'users' ? '' : 'none';
+    document.getElementById('admin-tab-activity').style.display = tab === 'activity' ? '' : 'none';
+    if (tab === 'activity') showActivityList(); else stopActivityRefresh();
+}
+document.querySelectorAll('#admin-tabs button').forEach(b => b.addEventListener('click', () => showAdminTab(b.dataset.tab)));
+closeAdminModal.addEventListener('click', stopActivityRefresh);
+
+function startActivityRefresh() {
+    stopActivityRefresh();
+    activityState.timer = setInterval(() => {
+        if (!adminModal.classList.contains('active')) return;
+        if (activityState.view === 'list') { showActivityList(true); return; }
+        const u = activityState.ui;
+        // No se refresca el detalle mientras se está escribiendo en algún formulario
+        if (activityState.uid && u && !u.customOpen && !u.windowOpen && !u.removeOpen && !u.creatingPw) showActivityDetail(activityState.uid, true);
+    }, 60000);
+}
+function stopActivityRefresh() {
+    clearInterval(activityState.timer);
+    activityState.timer = null;
+}
+
+async function showActivityList(quiet) {
+    activityState.view = 'list';
+    activityState.uid = null;
+    const root = document.getElementById('activity-content');
+    if (!quiet || !root.firstChild) root.innerHTML = '<div class="activity-loading">Cargando…</div>';
+    startActivityRefresh();
+    try {
+        const today = dateKey();
+        const [usageSnap, parSnap] = await Promise.all([
+            db.collection('usage').where('date', '==', today).get(),
+            db.collection('parental').get()
+        ]);
+        if (activityState.view !== 'list') return;
+        const secs = {};
+        usageSnap.forEach(d => { const v = d.data(); if (v && v.uid) secs[v.uid] = v.seconds || 0; });
+        const guarded = new Set();
+        parSnap.forEach(d => { if (d.data().enabled !== false) guarded.add(d.id); });
+
+        const people = [];
+        const seen = new Set();
+        [currentUserData].concat(allUsers).forEach(u => { if (u && !seen.has(u.uid)) { seen.add(u.uid); people.push(u); } });
+        people.sort((a, b) => ((secs[b.uid] || 0) - (secs[a.uid] || 0)) || String(a.name).localeCompare(String(b.name)));
+
+        root.innerHTML = '';
+        const now = new Date();
+        const head = mkEl('div', 'activity-head');
+        head.appendChild(mkEl('span', 'activity-head-title', 'Tiempo de uso de hoy'));
+        head.appendChild(mkEl('span', 'activity-head-date', DAY_NAMES[now.getDay()] + ' ' + now.getDate() + ' ' + MONTH_SHORT[now.getMonth()]));
+        root.appendChild(head);
+        const list = mkEl('div', 'activity-list');
+        people.forEach(u => {
+            const row = mkEl('div', 'activity-row');
+            row.tabIndex = 0;
+            const left = mkEl('div', 'activity-name');
+            const img = document.createElement('img');
+            img.className = 'activity-avatar';
+            img.alt = '';
+            img.src = getAvatarUrl(u, 'random', 40);
+            left.appendChild(img);
+            left.appendChild(mkEl('span', 'activity-name-text', u.name));
+            if (guarded.has(u.uid)) { const s = mkEl('span', 'activity-shield', '🛡️'); s.title = 'Control parental activo'; left.appendChild(s); }
+            row.appendChild(left);
+            row.appendChild(mkEl('div', 'activity-time', formatDuration(secs[u.uid] || 0)));
+            const open = () => showActivityDetail(u.uid);
+            row.addEventListener('click', open);
+            row.addEventListener('keydown', (e) => { if (e.key === 'Enter') open(); });
+            list.appendChild(row);
+        });
+        root.appendChild(list);
+    } catch (e) {
+        root.textContent = 'No se pudo cargar la actividad: ' + e.message;
+    }
+}
+
+function defaultActivityUi() {
+    return { weekday: new Date().getDay(), customOpen: false, windowOpen: false, removeOpen: false, creatingPw: false, msg: '' };
+}
+async function showActivityDetail(uid, quiet) {
+    activityState.view = 'detail';
+    activityState.uid = uid;
+    const root = document.getElementById('activity-content');
+    if (!quiet) root.innerHTML = '<div class="activity-loading">Cargando…</div>';
+    startActivityRefresh();
+    try {
+        const [uSnap, pDoc] = await Promise.all([
+            db.collection('usage').where('uid', '==', uid).get(),
+            db.collection('parental').doc(uid).get()
+        ]);
+        if (activityState.view !== 'detail' || activityState.uid !== uid) return;
+        const byDate = {};
+        uSnap.forEach(d => { const v = d.data(); if (v && v.date) byDate[v.date] = v.seconds || 0; });
+        activityState.ui = (quiet && activityState.ui) ? activityState.ui : defaultActivityUi();
+        activityState.data = { byDate: byDate, parental: pDoc.exists ? pDoc.data() : null };
+        renderActivityDetail();
+    } catch (e) {
+        root.textContent = 'No se pudo cargar la actividad: ' + e.message;
+    }
+}
+
+function renderActivityDetail() {
+    const root = document.getElementById('activity-content');
+    root.innerHTML = '';
+    const uid = activityState.uid;
+    const user = getUserById(uid) || { name: 'Usuario' };
+    const byDate = activityState.data.byDate;
+    const parental = activityState.data.parental;
+
+    const back = mkEl('button', 'activity-back', '← Volver a la lista');
+    back.type = 'button';
+    back.addEventListener('click', () => showActivityList());
+    root.appendChild(back);
+
+    const card = mkEl('div', 'activity-card');
+    card.appendChild(mkEl('h3', 'activity-username', user.name));
+    renderParentalSection(card, uid, parental, byDate);
+
+    const today = new Date();
+    const days = mkEl('div', 'activity-days');
+    for (let i = 0; i < 14; i++) {
+        const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
+        const secs = byDate[dateKey(d)] || 0;
+        const lim = (parental && parental.enabled !== false && parental.limits) ? parental.limits[String(d.getDay())] : undefined;
+        const row = mkEl('div', 'activity-day-row' + (typeof lim === 'number' && secs > lim * 60 ? ' over' : ''));
+        const label = mkEl('span', 'activity-day-label', DAY_NAMES[d.getDay()] + ' ' + d.getDate() + ' ');
+        label.appendChild(mkEl('small', '', MONTH_SHORT[d.getMonth()] + (i === 0 ? ' · hoy' : '')));
+        row.appendChild(label);
+        row.appendChild(mkEl('span', 'activity-day-time', formatDuration(secs)));
+        days.appendChild(row);
+    }
+    card.appendChild(days);
+    root.appendChild(card);
+}
+
+async function saveParentalFields(uid, fields) {
+    await db.collection('parental').doc(uid).update(Object.assign({ updatedAt: firebase.firestore.FieldValue.serverTimestamp() }, fields));
+    await showActivityDetail(uid, true);
+}
+async function enableParental(uid) {
+    const limits = {};
+    for (let i = 0; i < 7; i++) limits[String(i)] = 60;
+    await db.collection('parental').doc(uid).set({
+        enabled: true, limits: limits, from: '08:00', to: '21:00',
+        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+    });
+    activityState.ui = defaultActivityUi();
+    await showActivityDetail(uid, true);
+}
+async function onParentalButtonClick(uid) {
+    try {
+        const pw = await db.collection('parentalSettings').doc('main').get();
+        if (!pw.exists) {
+            activityState.ui.creatingPw = true;
+            renderActivityDetail();
+            return;
+        }
+        await enableParental(uid);
+    } catch (e) {
+        activityState.ui.msg = 'Error: ' + e.message;
+        renderActivityDetail();
+    }
+}
+
+function renderParentalSection(container, uid, parental, byDate) {
+    const ui = activityState.ui;
+    const sec = mkEl('div', 'parental-section');
+    const enabled = !!(parental && parental.enabled !== false);
+
+    if (!enabled) {
+        if (ui.creatingPw) {
+            sec.appendChild(mkEl('h4', 'parental-title', 'Crea tu contraseña de control parental'));
+            sec.appendChild(mkEl('p', 'parental-help', 'La necesitarás para quitar el control parental. Guárdala bien.'));
+            const p1 = mkEl('input'); p1.type = 'password'; p1.placeholder = 'Contraseña (mínimo 4 caracteres)'; p1.autocomplete = 'new-password';
+            const p2 = mkEl('input'); p2.type = 'password'; p2.placeholder = 'Repite la contraseña'; p2.autocomplete = 'new-password';
+            const msg = mkEl('div', 'parental-msg');
+            const ok = mkEl('button', 'btn-login parental-btn', 'Guardar y activar'); ok.type = 'button';
+            const cancel = mkEl('button', 'btn-secondary parental-btn', 'Cancelar'); cancel.type = 'button';
+            ok.addEventListener('click', async () => {
+                if (p1.value.length < 4) { msg.textContent = 'La contraseña debe tener al menos 4 caracteres.'; return; }
+                if (p1.value !== p2.value) { msg.textContent = 'Las contraseñas no coinciden.'; return; }
+                try {
+                    ok.disabled = true;
+                    await createParentalPassword(p1.value);
+                    await enableParental(uid);
+                } catch (e) { ok.disabled = false; msg.textContent = 'Error: ' + e.message; }
+            });
+            cancel.addEventListener('click', () => { ui.creatingPw = false; renderActivityDetail(); });
+            [p1, p2, msg, ok, cancel].forEach(n => sec.appendChild(n));
+        } else {
+            const b = mkEl('button', 'btn-login parental-btn', '🛡️ Control parental');
+            b.type = 'button';
+            b.addEventListener('click', () => onParentalButtonClick(uid));
+            sec.appendChild(b);
+            if (ui.msg) sec.appendChild(mkEl('div', 'parental-msg', ui.msg));
+        }
+        container.appendChild(sec);
+        return;
+    }
+
+    const wd = ui.weekday;
+    const limitRaw = parental.limits ? parental.limits[String(wd)] : undefined;
+    sec.appendChild(mkEl('div', 'parental-active', '🛡️ Control parental activo'));
+
+    // Días de la semana (lunes primero)
+    const chips = mkEl('div', 'parental-days');
+    [[1, 'L'], [2, 'M'], [3, 'X'], [4, 'J'], [5, 'V'], [6, 'S'], [0, 'D']].forEach(([d, l]) => {
+        const c = mkEl('button', 'parental-day' + (d === wd ? ' selected' : ''), l);
+        c.type = 'button'; c.title = DAY_NAMES[d];
+        c.addEventListener('click', () => { ui.weekday = d; renderActivityDetail(); });
+        chips.appendChild(c);
+    });
+    sec.appendChild(chips);
+
+    // Tiempo de ese día, en grande
+    const big = mkEl('div', 'parental-big', DAY_NAMES[wd] + ': ' + formatLimit(limitRaw));
+    sec.appendChild(big);
+    if (wd === new Date().getDay()) {
+        sec.appendChild(mkEl('div', 'parental-used', 'Hoy ha usado ' + formatDuration(byDate[dateKey()] || 0) +
+            (typeof limitRaw === 'number' ? ' de ' + formatLimit(limitRaw) : '')));
+    }
+    const dn = DAY_NAMES[wd].toLowerCase();
+    sec.appendChild(mkEl('div', 'parental-help', 'Se repite todos los ' + (dn.endsWith('s') ? dn : dn + 's') + '.'));
+
+    // Barra de media hora en media hora
+    const slider = mkEl('input', 'parental-slider');
+    slider.type = 'range'; slider.min = '0'; slider.max = '480'; slider.step = '30';
+    slider.value = String(Math.min(480, Math.round((typeof limitRaw === 'number' ? limitRaw : 0) / 30) * 30));
+    slider.addEventListener('input', () => { big.textContent = DAY_NAMES[wd] + ': ' + formatLimit(Number(slider.value)); });
+    slider.addEventListener('change', async () => {
+        try { await saveParentalFields(uid, { ['limits.' + wd]: Number(slider.value) }); }
+        catch (e) { ui.msg = 'Error: ' + e.message; renderActivityDetail(); }
+    });
+    sec.appendChild(slider);
+    const scale = mkEl('div', 'parental-scale');
+    ['0', '1 h', '2 h', '3 h', '4 h', '5 h', '6 h', '7 h', '8 h'].forEach(t => scale.appendChild(mkEl('span', '', t)));
+    sec.appendChild(scale);
+
+    // Personalizar tiempo (p. ej. 24 min)
+    const cBtn = mkEl('button', 'btn-secondary parental-btn', '⏱️ Personalizar tiempo');
+    cBtn.type = 'button';
+    cBtn.addEventListener('click', () => { ui.customOpen = !ui.customOpen; renderActivityDetail(); });
+    sec.appendChild(cBtn);
+    if (ui.customOpen) {
+        const row = mkEl('div', 'parental-inline');
+        const n = mkEl('input'); n.type = 'number'; n.min = '0'; n.max = '1440'; n.step = '1';
+        n.placeholder = 'Minutos (ej. 24)'; n.value = typeof limitRaw === 'number' ? String(limitRaw) : '';
+        const ok = mkEl('button', 'btn-login', 'Guardar'); ok.type = 'button';
+        const msg = mkEl('div', 'parental-msg');
+        ok.addEventListener('click', async () => {
+            const v = Number(n.value);
+            if (n.value === '' || !Number.isInteger(v) || v < 0 || v > 1440) { msg.textContent = 'Escribe un número de minutos entre 0 y 1440.'; return; }
+            try { ui.customOpen = false; await saveParentalFields(uid, { ['limits.' + wd]: v }); }
+            catch (e) { ui.msg = 'Error: ' + e.message; renderActivityDetail(); }
+        });
+        row.appendChild(n); row.appendChild(ok);
+        sec.appendChild(row); sec.appendChild(msg);
+    }
+
+    // Hora a la que puede estar
+    const wBtn = mkEl('button', 'btn-secondary parental-btn', '🕐 Hora a la que puede estar');
+    wBtn.type = 'button';
+    wBtn.addEventListener('click', () => { ui.windowOpen = !ui.windowOpen; renderActivityDetail(); });
+    sec.appendChild(wBtn);
+    sec.appendChild(mkEl('div', 'parental-used', 'Ahora: de ' + (parental.from || '--:--') + ' a ' + (parental.to || '--:--') + ' (todos los días)'));
+    if (ui.windowOpen) {
+        const row = mkEl('div', 'parental-inline');
+        const f = mkEl('input'); f.type = 'time'; f.value = parental.from || '08:00';
+        const t = mkEl('input'); t.type = 'time'; t.value = parental.to || '21:00';
+        const ok = mkEl('button', 'btn-login', 'Guardar'); ok.type = 'button';
+        const msg = mkEl('div', 'parental-msg');
+        ok.addEventListener('click', async () => {
+            const a = timeToMin(f.value), b = timeToMin(t.value);
+            if (a === null || b === null) { msg.textContent = 'Elige las dos horas.'; return; }
+            if (a >= b) { msg.textContent = 'La hora de inicio debe ser antes que la de fin.'; return; }
+            try { ui.windowOpen = false; await saveParentalFields(uid, { from: f.value, to: t.value }); }
+            catch (e) { ui.msg = 'Error: ' + e.message; renderActivityDetail(); }
+        });
+        row.appendChild(f); row.appendChild(mkEl('span', 'parental-to', 'a')); row.appendChild(t); row.appendChild(ok);
+        sec.appendChild(row); sec.appendChild(msg);
+    }
+
+    if (ui.msg) sec.appendChild(mkEl('div', 'parental-msg', ui.msg));
+
+    // Quitar control parental (pide la contraseña)
+    const rBtn = mkEl('button', 'parental-remove', '🛑 Quitar control parental');
+    rBtn.type = 'button';
+    rBtn.addEventListener('click', () => { ui.removeOpen = !ui.removeOpen; renderActivityDetail(); });
+    sec.appendChild(rBtn);
+    if (ui.removeOpen) {
+        const row = mkEl('div', 'parental-inline');
+        const pw = mkEl('input'); pw.type = 'password'; pw.placeholder = 'Tu contraseña de control parental'; pw.autocomplete = 'off';
+        const ok = mkEl('button', 'parental-remove', 'Confirmar'); ok.type = 'button';
+        const msg = mkEl('div', 'parental-msg');
+        ok.addEventListener('click', async () => {
+            try {
+                ok.disabled = true;
+                if (!(await verifyParentalPassword(pw.value))) { ok.disabled = false; msg.textContent = 'Contraseña incorrecta.'; return; }
+                await db.collection('parental').doc(uid).delete();
+                activityState.ui = defaultActivityUi();
+                await showActivityDetail(uid, true);
+            } catch (e) { ok.disabled = false; msg.textContent = 'Error: ' + e.message; }
+        });
+        row.appendChild(pw); row.appendChild(ok);
+        sec.appendChild(row); sec.appendChild(msg);
+    }
+    container.appendChild(sec);
+}
+
+// ─── Nº5 Encuestas en grupos ───
+const pollBtn = document.getElementById('poll-btn');
+const pollModal = document.getElementById('poll-modal');
+function updatePollButton() {
+    if (pollBtn) pollBtn.style.display = (activeChatUser && activeChatUser.isGroup) ? '' : 'none';
+}
+if (pollBtn && pollModal) {
+    pollBtn.addEventListener('click', () => {
+        if (!activeChatUser || !activeChatUser.isGroup) return;
+        pollModal.querySelectorAll('input').forEach(i => { i.value = ''; });
+        document.getElementById('poll-error').textContent = '';
+        pollModal.classList.add('active');
+        document.getElementById('poll-question').focus();
+    });
+    document.getElementById('close-poll-modal').addEventListener('click', () => pollModal.classList.remove('active'));
+    document.getElementById('btn-send-poll').addEventListener('click', sendPoll);
+}
+async function sendPoll() {
+    const q = document.getElementById('poll-question').value.trim();
+    const opts = Array.from(pollModal.querySelectorAll('.poll-option-input')).map(i => i.value.trim()).filter(Boolean);
+    const err = document.getElementById('poll-error');
+    if (!q) { err.textContent = 'Escribe la pregunta.'; return; }
+    if (opts.length < 2) { err.textContent = 'Pon al menos 2 opciones.'; return; }
+    if (hasProfanity([q].concat(opts).join(' '))) { pollModal.classList.remove('active'); applyStrike(); return; }
+    pollModal.classList.remove('active');
+    await sendMessage('📊 ' + q, 'poll', false, { poll: { question: q, options: opts.slice(0, 4) } });
+}
+function buildPollBox(box, msg) {
+    const opts = msg.poll.options.slice(0, 4).map(String);
+    const votes = msg.votes || {};
+    const myUid = auth.currentUser.uid;
+    const counts = opts.map(() => 0);
+    let total = 0;
+    Object.values(votes).forEach(v => { if (Number.isInteger(v) && v >= 0 && v < opts.length) { counts[v]++; total++; } });
+    box.querySelector('.poll-q').textContent = '📊 ' + String(msg.poll.question || '');
+    const list = box.querySelector('.poll-opts');
+    opts.forEach((label, i) => {
+        const pct = total ? Math.round(counts[i] * 100 / total) : 0;
+        const b = mkEl('button', 'poll-opt' + (votes[myUid] === i ? ' mine' : ''));
+        b.type = 'button';
+        const bar = mkEl('span', 'poll-bar'); bar.style.width = pct + '%';
+        b.appendChild(bar);
+        b.appendChild(mkEl('span', 'poll-label', label));
+        b.appendChild(mkEl('span', 'poll-count', counts[i] + (total ? ' · ' + pct + '%' : '')));
+        b.addEventListener('click', () => votePoll(msg.id, i));
+        list.appendChild(b);
+    });
+    box.querySelector('.poll-total').textContent = total + (total === 1 ? ' voto' : ' votos') + ' · toca otra vez tu opción para quitar el voto';
+}
+async function votePoll(msgId, idx) {
+    if (!auth.currentUser || parentalLocked) return;
+    const msg = allMessages.find(m => m.id === msgId);
+    if (!msg || msg.isDeleted || !msg.poll) return;
+    const uid = auth.currentUser.uid;
+    const current = msg.votes && msg.votes[uid];
+    try {
+        await db.collection('messages').doc(msgId).update({
+            ['votes.' + uid]: current === idx ? firebase.firestore.FieldValue.delete() : idx
+        });
+    } catch (e) {
+        console.error('Error al votar:', e);
+    }
+}
+
+// ─── Nº10 Reenviar mensajes ───
+const forwardModal = document.getElementById('forward-modal');
+let forwardingMsg = null;
+function openForwardModal(msg) {
+    if (!forwardModal) return;
+    forwardingMsg = msg;
+    document.getElementById('forward-search').value = '';
+    renderForwardList('');
+    forwardModal.classList.add('active');
+}
+function renderForwardList(filter) {
+    const list = document.getElementById('forward-list');
+    list.innerHTML = '';
+    const f = String(filter || '').toLowerCase();
+    const entities = allGroups.concat(allUsers.filter(u => u.disabled !== true));
+    entities.filter(e => !f || String(e.name).toLowerCase().includes(f)).forEach(e => {
+        const row = mkEl('div', 'forward-item');
+        const img = document.createElement('img');
+        img.alt = '';
+        img.src = e.isGroup ? 'https://ui-avatars.com/api/?name=' + encodeURIComponent(e.name) + '&background=6366f1&color=fff' : getAvatarUrl(e, 'random', 40);
+        row.appendChild(img);
+        row.appendChild(mkEl('span', 'forward-name', e.isGroup ? e.name : getDisplayName(e)));
+        if (e.isGroup) row.appendChild(mkEl('span', 'forward-tag', 'Grupo'));
+        row.addEventListener('click', () => forwardMessageTo(e));
+        list.appendChild(row);
+    });
+    if (!list.firstChild) list.appendChild(mkEl('div', 'forward-empty', 'No hay chats que coincidan.'));
+}
+async function forwardMessageTo(entity) {
+    const msg = forwardingMsg;
+    if (!msg || parentalLocked || !auth.currentUser) return;
+    const now = new Date();
+    const data = {
+        senderId: auth.currentUser.uid,
+        text: msg.text,
+        type: 'text',
+        audioOnly: false,
+        time: String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0'),
+        timestamp: firebase.firestore.FieldValue.serverTimestamp(),
+        readBy: [auth.currentUser.uid]
+    };
+    if (msg.sticker === true && STICKERS.includes(msg.text)) data.sticker = true; else data.forwarded = true;
+    if (entity.isGroup) data.groupId = entity.uid; else data.receiverId = entity.uid;
+    try {
+        await db.collection('messages').add(data);
+        forwardModal.classList.remove('active');
+        forwardingMsg = null;
+        showToast('➡️ Mensaje reenviado a ' + (entity.isGroup ? entity.name : getDisplayName(entity)));
+    } catch (e) {
+        console.error('Error al reenviar:', e);
+        alert('No se pudo reenviar el mensaje: ' + e.message);
+    }
+}
+if (forwardModal) {
+    document.getElementById('close-forward-modal').addEventListener('click', () => forwardModal.classList.remove('active'));
+    document.getElementById('forward-search').addEventListener('input', (e) => renderForwardList(e.target.value));
+}
+
+// ─── Nº7 Confeti (felicidades, cumpleaños...) ───
+const CONFETTI_RE = /(felicidades|feliz cumple|cumplea[ñn]os|enhorabuena|felicitaciones)/i;
+const confettiSeen = new Set();
+function checkConfetti(list) {
+    let fire = false;
+    const now = Date.now();
+    list.forEach(m => {
+        if (confettiSeen.has(m.id)) return;
+        confettiSeen.add(m.id);
+        if (m.isDeleted || m.type !== 'text' || !CONFETTI_RE.test(String(m.text || ''))) return;
+        const ts = (m.timestamp && typeof m.timestamp.toMillis === 'function') ? m.timestamp.toMillis() : now;
+        if (now - ts < 30000) fire = true;   // solo mensajes recién llegados, no el historial
+    });
+    if (fire) fireConfetti();
+}
+function fireConfetti() {
+    try { if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return; } catch (e) { /* sigue */ }
+    let layer = document.getElementById('confetti-layer');
+    if (!layer) { layer = document.createElement('div'); layer.id = 'confetti-layer'; document.body.appendChild(layer); }
+    const colors = ['#42A5F5', '#1E88E5', '#f43f5e', '#facc15', '#22c55e', '#a78bfa', '#fb923c'];
+    for (let i = 0; i < 60; i++) {
+        const p = document.createElement('span');
+        p.className = 'confetti-piece';
+        p.style.left = (Math.random() * 100) + 'vw';
+        p.style.background = colors[i % colors.length];
+        p.style.animationDuration = (2.2 + Math.random() * 1.6).toFixed(2) + 's';
+        p.style.animationDelay = (Math.random() * 0.6).toFixed(2) + 's';
+        p.style.setProperty('--drift', (Math.random() * 160 - 80).toFixed(0) + 'px');
+        p.style.transform = 'rotate(' + Math.round(Math.random() * 360) + 'deg)';
+        layer.appendChild(p);
+    }
+    setTimeout(() => { layer.innerHTML = ''; }, 4500);
+}
+
+// ─── Nº12 Aviso de "Sin conexión" ───
+(function setupOfflineBanner() {
+    let hideTimer = null;
+    function getBanner() {
+        let b = document.getElementById('offline-banner');
+        if (!b) { b = document.createElement('div'); b.id = 'offline-banner'; document.body.appendChild(b); }
+        return b;
+    }
+    function showOffline() {
+        const b = getBanner();
+        clearTimeout(hideTimer);
+        b.className = 'offline';
+        b.textContent = '📡 Sin conexión. Reintentando…';
+        b.style.display = 'block';
+    }
+    function showBack() {
+        const b = getBanner();
+        clearTimeout(hideTimer);
+        b.className = 'online';
+        b.textContent = '✅ Conexión recuperada';
+        b.style.display = 'block';
+        hideTimer = setTimeout(() => { b.style.display = 'none'; }, 2500);
+    }
+    window.addEventListener('offline', showOffline);
+    window.addEventListener('online', showBack);
+    if (navigator.onLine === false) showOffline();
 })();
