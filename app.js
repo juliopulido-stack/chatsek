@@ -20,7 +20,7 @@ try {
             new firebase.appCheck.ReCaptchaV3Provider('6LdyqYMsAAAAAPjGQD-PSjuIjarpCBXO-E-sw9sW'),
             true
         );
-        console.log("ChatSEK v3.4.14 - App Check activado.");
+        console.log("ChatSEK v3.4.15 - App Check activado.");
     }
 } catch (e) {
     console.error("App Check error:", e.message);
@@ -452,6 +452,14 @@ async function handleUserLogin(user) {
     const doc = await userDocRef.get();
 
     if (!doc.exists) {
+        // v3.4.15: una cuenta borrada por el SuperAdmin NO debe recrearse sola al volver a entrar
+        try {
+            const gone = await db.collection("deletedUsers").doc(user.uid).get();
+            if (gone.exists) {
+                showBanScreen("Cuenta eliminada", "Esta cuenta ha sido eliminada por un administrador y ya no puede entrar.");
+                return;
+            }
+        } catch (eGone) { console.warn("No se pudo comprobar deletedUsers:", eGone.message); }
         const name = user.email.split('@')[0];
         currentUserData = {
             uid: user.uid,
@@ -930,26 +938,74 @@ window.startEditUser = (uid) => {
     newUserPassword.value = "";
 };
 
+
+// ---- Crear cuentas sin cerrar la sesión del administrador (v3.4.15) ----
+const APP_CHECK_SITE_KEY = '6LdyqYMsAAAAAPjGQD-PSjuIjarpCBXO-E-sw9sW';
+async function createAccountWithoutLogout(email, password) {
+    let sec;
+    try {
+        sec = firebase.app('Secondary');
+    } catch (_) {
+        sec = firebase.initializeApp(firebaseConfig, 'Secondary');
+        try {
+            if (typeof firebase.appCheck === 'function') {
+                firebase.appCheck(sec).activate(new firebase.appCheck.ReCaptchaV3Provider(APP_CHECK_SITE_KEY), true);
+            }
+        } catch (eAc) { console.warn('App Check (segunda instancia):', eAc.message); }
+    }
+    const secAuth = sec.auth();
+    try { await secAuth.setPersistence(firebase.auth.Auth.Persistence.NONE); } catch (_) { /* no crítico */ }
+    const cred = await secAuth.createUserWithEmailAndPassword(email, password);
+    const uid = cred.user.uid;
+    try { await secAuth.signOut(); } catch (_) { /* no crítico */ }
+    return uid;
+}
+
+// Método antiguo (solo si App Check bloquea el nuevo): cierra la sesión del admin y pide su contraseña.
+async function createAccountLegacy(email, password) {
+    const adminEmail = auth.currentUser.email;
+    const adminPasswordInput = prompt(
+        `Para crear el usuario "${email}", introduce tu contraseña de administrador para restaurar tu sesión:`
+    );
+    if (!adminPasswordInput) throw new Error('Creación cancelada.');
+    isCreatingUser = true; // ignora la sesión momentánea de la cuenta nueva (ver onAuthStateChanged)
+    const cred = await auth.createUserWithEmailAndPassword(email, password);
+    const newUid = cred.user.uid;
+    await auth.signOut();
+    isCreatingUser = false;
+    await auth.signInWithEmailAndPassword(adminEmail, adminPasswordInput);
+    return newUid;
+}
+
 window.deleteUser = async (uid) => {
     if (!confirm("¿Seguro que quieres borrar este usuario? Se eliminará su cuenta de acceso permanentemente.")) return;
     try {
-        // 1. Delete Firestore document
+        // 1. Marca de "cuenta eliminada": impide que la cuenta de acceso (si sigue viva) vuelva a crear su ficha
+        await db.collection("deletedUsers").doc(uid).set({
+            uid: uid,
+            deletedBy: currentUserData ? currentUserData.uid : null,
+            deletedAt: firebase.firestore.FieldValue.serverTimestamp()
+        });
+
+        // 2. Borrar la ficha de Firestore
         await db.collection("users").doc(uid).delete();
 
-        // 2. Attempt to delete from Firebase Auth via Cloud Function
-        // Requires a deployed Cloud Function named 'deleteAuthUser'
+        // 3. Borrar la cuenta de Firebase Auth con la Cloud Function 'deleteAuthUser' (si está desplegada)
+        let authDeleted = false;
         try {
-            const deleteAuthUser = firebase.functions ? firebase.functions().httpsCallable('deleteAuthUser') : null;
-            if (deleteAuthUser) {
-                await deleteAuthUser({ uid });
-            } else {
-                console.warn("Firebase Functions not initialized — Auth account NOT deleted. Deploy 'deleteAuthUser' Cloud Function to fully remove the user.");
+            if (typeof firebase.functions === 'function') {
+                await firebase.functions().httpsCallable('deleteAuthUser')({ uid });
+                authDeleted = true;
             }
         } catch (fnErr) {
-            console.warn("Cloud Function 'deleteAuthUser' unavailable. The Auth account was NOT deleted and the user may still be able to log in.", fnErr);
+            console.warn("Cloud Function 'deleteAuthUser' no disponible:", fnErr);
         }
 
-        alert("Usuario eliminado de la base de datos.\n⚠️ Nota: si no tienes desplegada la Cloud Function 'deleteAuthUser', la cuenta de acceso de este usuario sigue activa en Firebase Auth.");
+        if (authDeleted) {
+            alert("Usuario eliminado por completo (ficha y cuenta de acceso).");
+        } else {
+            alert("Usuario eliminado de la app.\nSu cuenta de acceso sigue en Firebase, pero ya NO puede entrar: verá \"Cuenta eliminada\".\nSi quieres quitarla del todo, bórrala en Firebase → Authentication → Usuarios.");
+        }
     } catch (e) {
         alert("Error: " + e.message);
     }
@@ -995,46 +1051,43 @@ adminCreateForm.addEventListener('submit', async (e) => {
             await db.collection("users").doc(editingUserId).update(updateData);
             alert("Usuario actualizado");
         } else {
-            // V9 FIX: Use the primary auth instance. Save admin credentials
-            // to restore the session after creating the new user account.
-            const adminEmail = auth.currentUser.email;
-            const adminUid = auth.currentUser.uid;
-            const adminPasswordInput = prompt(
-                `Para crear el usuario "${email}", introduce tu contraseña de administrador para restaurar tu sesión:`
-            );
-            if (!adminPasswordInput) return;
+            // v3.4.15: la cuenta se crea con una SEGUNDA instancia de Firebase, así tu sesión
+            // de administrador nunca se cierra y ya no hace falta escribir tu contraseña.
+            let newUid;
+            try {
+                newUid = await createAccountWithoutLogout(email, password);
+            } catch (e1) {
+                // Plan B: si App Check bloquea la segunda instancia, se usa el método antiguo (pide contraseña)
+                if (/app-check|appcheck/i.test((e1.code || '') + ' ' + (e1.message || ''))) {
+                    newUid = await createAccountLegacy(email, password);
+                } else {
+                    throw e1;
+                }
+            }
 
-            // Create the new user (this signs us out of the admin session)
-            isCreatingUser = true; // ignora la sesión momentánea de la cuenta nueva (ver onAuthStateChanged)
-            const cred = await auth.createUserWithEmailAndPassword(email, password);
-            const newUid = cred.user.uid;
-
-            // V2 FIX: Never store the password in Firestore.
-            await db.collection("users").doc(newUid).set({
-                uid: newUid,
-                email: email,
-                name: name,
-                role: role,
-                status: "offline",
-                phoneNumber: await generateUniquePhoneNumber(),
-                lastSeen: firebase.firestore.FieldValue.serverTimestamp()
-            });
-
-            // Sign out the newly created user and restore the admin session
-            await auth.signOut();
-            isCreatingUser = false;
-            await auth.signInWithEmailAndPassword(adminEmail, adminPasswordInput);
+            // Nunca se guarda la contraseña en Firestore.
+            try {
+                await db.collection("users").doc(newUid).set({
+                    uid: newUid,
+                    email: email,
+                    name: name,
+                    role: role,
+                    status: "offline",
+                    phoneNumber: await generateUniquePhoneNumber(),
+                    lastSeen: firebase.firestore.FieldValue.serverTimestamp()
+                });
+            } catch (e2) {
+                throw new Error("La cuenta de acceso se creó, pero no se pudo guardar su ficha (" + e2.message + "). Bórrala en Firebase → Authentication → Usuarios y vuelve a crearla.");
+            }
             alert("Usuario registrado: " + email);
         }
         resetAdminForm();
     } catch (err) {
         console.error("Error completo en Admin Panel:", err);
-        // Si algo falla a medias no se debe quedar la sesión de la cuenta nueva abierta con la pantalla del admin
+        // Por si el método antiguo dejó abierta la sesión de la cuenta nueva
         isCreatingUser = false;
-        if (auth.currentUser && typeof editingUserId !== 'undefined' && !editingUserId) {
-            try {
-                if (auth.currentUser.uid !== (currentUserData && currentUserData.uid)) await auth.signOut();
-            } catch (e2) { /* nada más que hacer */ }
+        if (auth.currentUser && currentUserData && auth.currentUser.uid !== currentUserData.uid) {
+            try { await auth.signOut(); } catch (e3) { /* nada más que hacer */ }
         }
         if (err.code === 'auth/too-many-requests') {
             alert("⚠️ BLOQUEO TEMPORAL DE FIREBASE:\nHas realizado demasiadas solicitudes de creación de usuario seguidas.\n\nPor seguridad, Firebase ha bloqueado tu IP unos minutos. Espera 5-10 minutos e inténtalo de nuevo, o prueba a cambiar de red (datos móviles).");
@@ -1102,6 +1155,7 @@ function setupGroupsListener() {
                 if (updatedActive) {
                     activeChatUser = updatedActive;
                     updateHeaderStatus();
+                    renderPinnedBar();
                 }
             }
         });
@@ -1571,6 +1625,7 @@ function renderMessages() {
     const prevTop = chatMessages.scrollTop;
     const nearBottom = (chatMessages.scrollHeight - chatMessages.scrollTop - chatMessages.clientHeight) < 160;
     Array.from(chatMessages.children).forEach(c => { if (c.id !== 'welcome-message') c.remove(); });
+    renderPinnedBar();
     if (!activeChatUser) return;
     const chatChanged = lastRenderedChatUid !== activeChatUser.uid;
     lastRenderedChatUid = activeChatUser.uid;
@@ -1667,36 +1722,22 @@ function renderMessages() {
         } else {
             // V3 FIX: text messages from users MUST be escaped to prevent XSS.
             // Los saltos de línea se escriben DESPUÉS de escapar, así que no abren la puerta a HTML ajeno.
-            const safeText = escapeHtml(msg.text).replace(/\r?\n/g, '<br>');
-            el.innerHTML = `${replyHtml}${senderName}${safeText}${editedHtml}<span class="time">${msg.time}</span>${optionsHtml}`;
+            if (msg.sticker === true && STICKERS.includes(msg.text)) {
+                // v3.4.15: sticker = emoji grande sin burbuja (solo los de la lista, nunca texto libre)
+                el.classList.add('sticker-msg');
+                el.innerHTML = `${replyHtml}${senderName}<span class="sticker-big">${escapeHtml(msg.text)}</span><span class="time">${msg.time}</span>${optionsHtml}`;
+            } else {
+                if (isEmojiOnly(msg.text)) el.classList.add('emoji-only');
+                const safeText = escapeHtml(msg.text).replace(/\r?\n/g, '<br>');
+                el.innerHTML = `${replyHtml}${senderName}${safeText}${editedHtml}<span class="time">${msg.time}</span>${optionsHtml}`;
+            }
         }
         
         // v3.4.9: ticks de lectura (✓ ✓✓), reacciones y pulsación larga
         decorateMessage(el, msg, isMine);
 
-        // Touch events for Swipe to Reply
-        let touchStartX = 0;
-        let touchEndX = 0;
-        
-        el.addEventListener('touchstart', e => {
-            touchStartX = e.changedTouches[0].screenX;
-        }, {passive: true});
-        
-        el.addEventListener('touchend', e => {
-            touchEndX = e.changedTouches[0].screenX;
-            handleSwipeReply();
-        }, {passive: true});
-        
-        function handleSwipeReply() {
-            // Swipe right (> 40px)
-            if (touchEndX - touchStartX > 40) {
-                const userSource = isMine ? 'Tú' : (activeChatUser.isGroup ? (allUsers.find(u => u.uid === msg.senderId)?.name || 'Unknown') : activeChatUser.name);
-                let txt = msg.text;
-                if (msg.type === 'audio') txt = '🎵 Nota de voz';
-                else if (msg.type === 'call') txt = '📞 Llamada';
-                prepareReply(msg.id, userSource, txt);
-            }
-        }
+        // v3.4.15: deslizar hacia la derecha para responder (el mensaje sigue al dedo)
+        attachSwipeToReply(el, msg);
 
         chatMessages.appendChild(el);
     });
@@ -2216,30 +2257,8 @@ if (contactSearchInput) {
 }
 if (emojiBtn) {
     emojiBtn.addEventListener('click', () => {
-        if (emojiPicker) {
-            emojiPicker.remove();
-            emojiPicker = null;
-            return;
-        }
-
-        emojiPicker = document.createElement('div');
-        emojiPicker.className = 'emoji-picker';
-
-        const emojis = ["😀", "😂", "🥰", "😍", "😎", "🤔", "😜", "😇", "🥳", "😭", "👍", "❤️", "🔥", "✨", "🙌", "🙏", "🚀", "🎉"];
-
-        emojis.forEach(emoji => {
-            const span = document.createElement('span');
-            span.className = 'emoji-item';
-            span.textContent = emoji;
-            span.onclick = () => {
-                messageInput.value += emoji;
-                messageInput.focus();
-                // Trigger input event to show send button if needed
-                messageInput.dispatchEvent(new Event('input'));
-            };
-            emojiPicker.appendChild(span);
-        });
-
+        if (emojiPicker) { emojiPicker.remove(); emojiPicker = null; return; }
+        emojiPicker = buildEmojiPanel();
         document.getElementById('chat-input-area').appendChild(emojiPicker);
     });
 }
@@ -2473,6 +2492,15 @@ function decorateMessage(el, msg, isMine) {
         if (REACTION_EMOJIS.includes(e)) counts[e] = (counts[e] || 0) + 1;
     });
     const mineEmoji = msg.reactions && msg.reactions[myUid];
+    // v3.4.15: reacciones NUEVAS (respecto a la última vez que se pintó este mensaje) se animan
+    const prevReacts = reactionSnapshot.get(msg.id);
+    const freshEmojis = new Set();
+    if (prevReacts) {
+        Object.entries(msg.reactions || {}).forEach(([uid, em]) => {
+            if (prevReacts[uid] !== em && REACTION_EMOJIS.includes(em)) freshEmojis.add(em);
+        });
+    }
+    reactionSnapshot.set(msg.id, Object.assign({}, msg.reactions || {}));
     const keys = Object.keys(counts);
     if (keys.length > 0) {
         el.classList.add('has-reactions');
@@ -2481,6 +2509,7 @@ function decorateMessage(el, msg, isMine) {
         keys.forEach(emoji => {
             const chip = document.createElement('span');
             if (emoji === mineEmoji) chip.className = 'mine';
+            if (freshEmojis.has(emoji)) chip.classList.add('react-pop');
             chip.textContent = emoji;
             if (counts[emoji] > 1) {
                 const c = document.createElement('span');
@@ -2491,6 +2520,7 @@ function decorateMessage(el, msg, isMine) {
             bar.appendChild(chip);
         });
         el.appendChild(bar);
+        if (freshEmojis.size) spawnReactionBurst(el, Array.from(freshEmojis)[0]);
     }
 
     // Pulsación larga (móvil) o clic derecho (escritorio)
@@ -2536,6 +2566,19 @@ function showReactionPicker(el, msg) {
         });
         picker.appendChild(s);
     });
+    // v3.4.15: acciones extra (responder y, en grupos, fijar)
+    if (!msg.isDeleted) {
+        const rp = document.createElement('span');
+        rp.className = 'picker-action'; rp.textContent = '↩️'; rp.title = 'Responder';
+        rp.addEventListener('click', (e) => { e.stopPropagation(); closeReactionPickers(); startReplyTo(msg); });
+        picker.appendChild(rp);
+        if (activeChatUser && activeChatUser.isGroup && canPinInActiveGroup() && msg.type === 'text' && !msg.sticker) {
+            const pp = document.createElement('span');
+            pp.className = 'picker-action'; pp.textContent = '📌'; pp.title = 'Fijar mensaje';
+            pp.addEventListener('click', (e) => { e.stopPropagation(); closeReactionPickers(); pinGroupMessage(msg); });
+            picker.appendChild(pp);
+        }
+    }
     reactionPickerOpenedAt = Date.now();
     el.appendChild(picker);
 }
@@ -2993,3 +3036,252 @@ document.addEventListener('keydown', (e) => {
     if (adminModal.classList.contains('active')) adminModal.classList.remove('active');
     else btnAdminPanel.click();
 });
+
+
+// ═══════════════ v3.4.15: nuevas funciones ═══════════════
+
+// ─── Panel de emojis y stickers ───
+const EMOJI_SETS = {
+    '😀': ['😀','😃','😄','😁','😆','😅','😂','🤣','😊','🙂','😉','😍','🥰','😘','😋','😜','🤪','😎','🤩','🥳','😏','😴','🤔','🤗','😬','😱','😭','😢','😡','🥺','😇','🤭'],
+    '👍': ['👍','👎','👏','🙌','🙏','💪','👋','🤝','✌️','🤞','👌','🤙','☝️','👀','🧠','❤️','💙','💚','💛','💜','🧡','💔','✨','🔥','⭐','💯','🎉','🎈','🎁'],
+    '🐶': ['🐶','🐱','🐭','🐹','🐰','🦊','🐻','🐼','🐨','🐯','🦁','🐮','🐷','🐸','🐵','🐔','🐧','🐦','🦆','🦉','🦄','🐝','🦋','🐢','🐙','🐬','🐳','🦖'],
+    '⚽': ['⚽','🏀','🏈','⚾','🎾','🏐','🏓','🎮','🎲','🎯','🎨','🎸','🎧','🚲','🛹','🏆','🥇','🍕','🍔','🍟','🌭','🍦','🍩','🍪','🍎','🍌','🍓','🥤']
+};
+const STICKERS = ['🦄','🐶','🐱','🐼','🦊','🐸','🐵','🦁','🐯','🐧','🦖','🐙','⚽','🏀','🎮','🚀','🌈','🍕','🍦','🎂','🎉','🏆','💙','⭐'];
+
+function isEmojiOnly(t) {
+    if (typeof t !== 'string' || !t || t.length > 24) return false;
+    try {
+        if (!/^(?:\p{Extended_Pictographic}|\u200d|\ufe0f|\s)+$/u.test(t)) return false;
+        return (t.match(/\p{Extended_Pictographic}/gu) || []).length <= 3;
+    } catch (e) { return false; }
+}
+
+function insertEmojiInInput(emoji) {
+    const v = messageInput.value;
+    const st = typeof messageInput.selectionStart === 'number' ? messageInput.selectionStart : v.length;
+    const en = typeof messageInput.selectionEnd === 'number' ? messageInput.selectionEnd : st;
+    messageInput.value = v.slice(0, st) + emoji + v.slice(en);
+    try { messageInput.setSelectionRange(st + emoji.length, st + emoji.length); } catch (e) { /* no crítico */ }
+    messageInput.focus();
+    messageInput.dispatchEvent(new Event('input'));
+}
+
+async function sendSticker(emoji) {
+    if (!activeChatUser || editingMessageId || !STICKERS.includes(emoji)) return;
+    await sendMessage(emoji, 'text', false, { sticker: true });
+}
+
+function buildEmojiPanel() {
+    const panel = document.createElement('div');
+    panel.className = 'emoji-picker emoji-panel';
+    const tabs = document.createElement('div');
+    tabs.className = 'emoji-tabs';
+    const grid = document.createElement('div');
+    grid.className = 'emoji-grid';
+    const tabKeys = Object.keys(EMOJI_SETS).concat(['🎭']);
+    function show(key) {
+        Array.from(tabs.children).forEach(b => b.classList.toggle('active', b.dataset.tab === key));
+        grid.innerHTML = '';
+        grid.classList.toggle('stickers', key === '🎭');
+        const list = key === '🎭' ? STICKERS : EMOJI_SETS[key];
+        list.forEach(emoji => {
+            const span = document.createElement('span');
+            span.className = key === '🎭' ? 'sticker-item' : 'emoji-item';
+            span.textContent = emoji;
+            span.addEventListener('click', () => {
+                if (key === '🎭') {
+                    sendSticker(emoji);
+                    if (emojiPicker) { emojiPicker.remove(); emojiPicker = null; }
+                } else {
+                    insertEmojiInInput(emoji);
+                }
+            });
+            grid.appendChild(span);
+        });
+    }
+    tabKeys.forEach(k => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.dataset.tab = k; b.textContent = k;
+        b.title = k === '🎭' ? 'Stickers' : 'Emojis';
+        b.addEventListener('click', () => show(k));
+        tabs.appendChild(b);
+    });
+    panel.appendChild(tabs); panel.appendChild(grid);
+    show(tabKeys[0]);
+    return panel;
+}
+
+// ─── Animación de reacciones ───
+const reactionSnapshot = new Map();
+function spawnReactionBurst(el, emoji) {
+    const box = document.createElement('span');
+    box.className = 'reaction-burst';
+    for (let i = 0; i < 6; i++) {
+        const s = document.createElement('span');
+        s.textContent = emoji;
+        s.style.setProperty('--dx', (Math.random() * 70 - 35).toFixed(0) + 'px');
+        s.style.setProperty('--dy', (-(45 + Math.random() * 45)).toFixed(0) + 'px');
+        s.style.animationDelay = (i * 70) + 'ms';
+        box.appendChild(s);
+    }
+    el.appendChild(box);
+    setTimeout(() => { if (box.parentNode) box.remove(); }, 1500);
+}
+
+// ─── Responder (botón del selector y deslizando) ───
+function replyPreviewText(msg) {
+    if (msg.type === 'audio') return '🎵 Nota de voz';
+    if (msg.type === 'call') return '📞 Llamada';
+    if (msg.type === 'image') return '🖼️ Imagen';
+    if (msg.type === 'file') return '📎 Archivo';
+    return String(msg.text || '').slice(0, 200);
+}
+function startReplyTo(msg) {
+    if (!activeChatUser || !msg || msg.isDeleted) return;
+    const isMine = msg.senderId === auth.currentUser.uid;
+    let name = 'Tú';
+    if (!isMine) {
+        name = activeChatUser.isGroup
+            ? ((allUsers.find(u => u.uid === msg.senderId) || {}).name || 'Alguien')
+            : getDisplayName(activeChatUser);
+    }
+    prepareReply(msg.id, name, replyPreviewText(msg));
+}
+function attachSwipeToReply(el, msg) {
+    if (msg.isDeleted || msg.type === 'call') return;
+    const hint = document.createElement('span');
+    hint.className = 'swipe-reply-hint';
+    hint.innerHTML = '<i class="fas fa-reply"></i>';
+    el.appendChild(hint);
+    let sx = 0, sy = 0, dx = 0, mode = null, tracking = false;
+    el.addEventListener('touchstart', (e) => {
+        const t = e.touches[0];
+        sx = t.clientX; sy = t.clientY; dx = 0; mode = null; tracking = true;
+        el.classList.remove('swipe-release');
+    }, { passive: true });
+    el.addEventListener('touchmove', (e) => {
+        if (!tracking) return;
+        const t = e.touches[0];
+        const mx = t.clientX - sx, my = t.clientY - sy;
+        if (mode === null && (Math.abs(mx) > 8 || Math.abs(my) > 8)) {
+            // Solo cuenta si el gesto es claramente horizontal y hacia la derecha (si no, es scroll)
+            mode = (mx > 0 && Math.abs(mx) > Math.abs(my) * 1.5) ? 'h' : 'v';
+        }
+        if (mode !== 'h') return;
+        dx = Math.min(mx, 80);
+        el.style.transform = 'translateX(' + dx + 'px)';
+        hint.style.opacity = String(Math.min(dx / 60, 1));
+    }, { passive: true });
+    const finish = () => {
+        if (!tracking) return;
+        tracking = false;
+        const fire = mode === 'h' && dx >= 60;
+        el.classList.add('swipe-release');
+        el.style.transform = '';
+        hint.style.opacity = '0';
+        if (fire) {
+            if (navigator.vibrate) { try { navigator.vibrate(15); } catch (e) { /* no crítico */ } }
+            startReplyTo(msg);
+        }
+    };
+    el.addEventListener('touchend', finish);
+    el.addEventListener('touchcancel', finish);
+}
+
+// ─── Mensaje fijado en grupos ───
+function canPinInActiveGroup() {
+    if (!activeChatUser || !activeChatUser.isGroup || !currentUserData) return false;
+    return activeChatUser.createdBy === auth.currentUser.uid ||
+        ['admin', 'super_admin'].includes(currentUserData.role);
+}
+async function pinGroupMessage(msg) {
+    if (!canPinInActiveGroup() || !msg || msg.type !== 'text') return;
+    const sender = allUsers.find(u => u.uid === msg.senderId);
+    try {
+        await db.collection("groups").doc(activeChatUser.uid).update({
+            pinnedMessage: {
+                id: msg.id,
+                text: String(msg.text || '').slice(0, 200),
+                senderName: sender ? sender.name : 'Alguien'
+            }
+        });
+    } catch (e) {
+        console.error("Error al fijar el mensaje:", e);
+        alert("No se pudo fijar el mensaje: " + e.message);
+    }
+}
+async function unpinGroupMessage() {
+    if (!canPinInActiveGroup()) return;
+    try {
+        await db.collection("groups").doc(activeChatUser.uid).update({
+            pinnedMessage: firebase.firestore.FieldValue.delete()
+        });
+    } catch (e) {
+        console.error("Error al quitar el mensaje fijado:", e);
+    }
+}
+function renderPinnedBar() {
+    const bar = document.getElementById('pinned-bar');
+    if (!bar) return;
+    const pm = activeChatUser && activeChatUser.isGroup && activeChatUser.pinnedMessage;
+    if (!pm || !pm.text) { bar.style.display = 'none'; return; }
+    bar.style.display = 'flex';
+    document.getElementById('pinned-text').textContent = (pm.senderName ? pm.senderName + ': ' : '') + pm.text;
+    document.getElementById('pinned-unpin').style.display = canPinInActiveGroup() ? '' : 'none';
+}
+(function setupPinnedBar() {
+    const bar = document.getElementById('pinned-bar');
+    if (!bar) return;
+    document.getElementById('pinned-unpin').addEventListener('click', (e) => { e.stopPropagation(); unpinGroupMessage(); });
+    document.getElementById('pinned-text').addEventListener('click', () => {
+        const pm = activeChatUser && activeChatUser.pinnedMessage;
+        if (!pm) return;
+        const target = Array.from(chatMessages.querySelectorAll('.message')).find(m => m.dataset.id === pm.id);
+        if (target) {
+            target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+            target.classList.add('flash-msg');
+            setTimeout(() => target.classList.remove('flash-msg'), 1600);
+        }
+    });
+})();
+
+// ─── Fondo del chat y color de las burbujas (cada persona elige el suyo; se guarda en este dispositivo) ───
+const LOOK_KEY = 'chatsek-look';
+const BG_CHOICES = [['none', 'Normal'], ['balls', '⚽'], ['stars', '⭐'], ['clouds', '☁️'], ['hearts', '💙'], ['dots', '•••']];
+const BUBBLE_CHOICES = [['blue', '#42A5F5'], ['green', '#2e9e5b'], ['purple', '#8559d6'], ['pink', '#e0568a'], ['orange', '#e8832a'], ['teal', '#1f9d94']];
+function loadLook() {
+    try {
+        const v = JSON.parse(localStorage.getItem(LOOK_KEY) || '{}');
+        return {
+            bg: BG_CHOICES.some(b => b[0] === v.bg) ? v.bg : 'none',
+            bubble: BUBBLE_CHOICES.some(b => b[0] === v.bubble) ? v.bubble : 'blue'
+        };
+    } catch (e) { return { bg: 'none', bubble: 'blue' }; }
+}
+function saveLook(look) { try { localStorage.setItem(LOOK_KEY, JSON.stringify(look)); } catch (e) { /* sin almacenamiento: se aplica solo esta sesión */ } }
+function applyLook(look) {
+    document.documentElement.setAttribute('data-chatbg', look.bg);
+    document.documentElement.setAttribute('data-bubble', look.bubble);
+    document.querySelectorAll('#bg-options button').forEach(b => b.classList.toggle('selected', b.dataset.value === look.bg));
+    document.querySelectorAll('#bubble-options button').forEach(b => b.classList.toggle('selected', b.dataset.value === look.bubble));
+}
+(function setupLookSettings() {
+    const bgBox = document.getElementById('bg-options');
+    const buBox = document.getElementById('bubble-options');
+    let look = loadLook();
+    if (bgBox) BG_CHOICES.forEach(([val, label]) => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.dataset.value = val; b.textContent = label; b.className = 'look-bg-btn';
+        b.addEventListener('click', () => { look = Object.assign({}, look, { bg: val }); saveLook(look); applyLook(look); });
+        bgBox.appendChild(b);
+    });
+    if (buBox) BUBBLE_CHOICES.forEach(([val, color]) => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.dataset.value = val; b.className = 'look-bubble-btn';
+        b.style.background = color; b.title = val;
+        b.addEventListener('click', () => { look = Object.assign({}, look, { bubble: val }); saveLook(look); applyLook(look); });
+        buBox.appendChild(b);
+    });
+    applyLook(look);
+})();
