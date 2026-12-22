@@ -2890,3 +2890,7 @@ html[data-fontsize] .message.emoji-only { font-size: 34px; line-height: 1.2; }
 @media (prefers-reduced-motion: reduce) {
     .confetti-piece { animation: none !important; display: none; }
 }
+
+/* v3.4.17: avisos de conexión en la pestaña Actividad */
+.activity-error { padding: 16px; color: var(--error); line-height: 1.5; background: rgba(220, 38, 38, 0.08); border-radius: 10px; margin-bottom: 14px; }
+.activity-warning { padding: 10px 14px; font-size: 13px; line-height: 1.4; color: #92400e; background: #fef3c7; border-radius: 10px; margin-bottom: 12px; }
