@@ -20,7 +20,7 @@ try {
             new firebase.appCheck.ReCaptchaV3Provider('6LdyqYMsAAAAAPjGQD-PSjuIjarpCBXO-E-sw9sW'),
             true
         );
-        console.log("ChatSEK v3.4.16 - App Check activado.");
+        console.log("ChatSEK v3.4.17 - App Check activado.");
     }
 } catch (e) {
     console.error("App Check error:", e.message);
@@ -3404,7 +3404,7 @@ let parentalWarnedKey = '';
 async function refreshParental() {
     if (!auth.currentUser) return;
     try {
-        const pd = await db.collection('parental').doc(auth.currentUser.uid).get();
+        const pd = await getDocRetry(db.collection('parental').doc(auth.currentUser.uid));
         parentalData = pd.exists ? pd.data() : null;
     } catch (e) {
         console.warn('No se pudo leer el control parental:', e.message);
@@ -3507,7 +3507,7 @@ async function createParentalPassword(pw) {
     });
 }
 async function verifyParentalPassword(pw) {
-    const d = await db.collection('parentalSettings').doc('main').get();
+    const d = await getDocRetry(db.collection('parentalSettings').doc('main'));
     if (!d.exists) return false;
     const v = d.data();
     return (await hashParentalPassword(pw, v.salt)) === v.hash;
@@ -3515,6 +3515,34 @@ async function verifyParentalPassword(pw) {
 
 // ─── Panel de administración con pestañas (la de Actividad es solo para el SuperAdmin) ───
 const activityState = { view: 'list', uid: null, timer: null, ui: null, data: null };
+
+// v3.4.17: si Firebase dice "client is offline" (corte momentáneo, pestaña dormida...), se reintenta solo
+let FIRESTORE_RETRY_MS = 1200;
+function isOfflineError(e) { return !!e && (e.code === 'unavailable' || /offline/i.test(String(e.message || ''))); }
+async function getDocRetry(ref, tries) {
+    tries = tries || 3;
+    for (let i = 1; ; i++) {
+        try { return await ref.get(); }
+        catch (e) {
+            if (!isOfflineError(e) || i >= tries) throw e;
+            await new Promise(r => setTimeout(r, FIRESTORE_RETRY_MS));
+        }
+    }
+}
+function activityErrorText(e) {
+    if (e && e.code === 'permission-denied') return 'Faltan permisos: comprueba que has publicado las reglas nuevas de Firestore (las de la versión 3.4.16 o posterior).';
+    if (isOfflineError(e)) return 'Ahora mismo no hay conexión con la base de datos. Comprueba tu internet y pulsa Reintentar. Si sigue igual, recarga la página con Ctrl + F5.';
+    return 'No se pudo cargar la actividad: ' + ((e && e.message) || e);
+}
+function showActivityError(e, retryFn) {
+    const root = document.getElementById('activity-content');
+    root.innerHTML = '';
+    root.appendChild(mkEl('div', 'activity-error', activityErrorText(e)));
+    const b = mkEl('button', 'btn-login', 'Reintentar');
+    b.type = 'button';
+    b.addEventListener('click', retryFn);
+    root.appendChild(b);
+}
 
 function isSuperAdminNow() { return !!(currentUserData && currentUserData.role === 'super_admin'); }
 
@@ -3597,8 +3625,11 @@ async function showActivityList(quiet) {
             list.appendChild(row);
         });
         root.appendChild(list);
+        if ((usageSnap.metadata && usageSnap.metadata.fromCache) || (parSnap.metadata && parSnap.metadata.fromCache)) {
+            root.insertBefore(mkEl('div', 'activity-warning', '⚠️ Datos guardados en este dispositivo: no hay conexión con el servidor, puede no estar al día.'), list);
+        }
     } catch (e) {
-        root.textContent = 'No se pudo cargar la actividad: ' + e.message;
+        showActivityError(e, () => showActivityList());
     }
 }
 
@@ -3614,7 +3645,7 @@ async function showActivityDetail(uid, quiet) {
     try {
         const [uSnap, pDoc] = await Promise.all([
             db.collection('usage').where('uid', '==', uid).get(),
-            db.collection('parental').doc(uid).get()
+            getDocRetry(db.collection('parental').doc(uid))
         ]);
         if (activityState.view !== 'detail' || activityState.uid !== uid) return;
         const byDate = {};
@@ -3622,8 +3653,12 @@ async function showActivityDetail(uid, quiet) {
         activityState.ui = (quiet && activityState.ui) ? activityState.ui : defaultActivityUi();
         activityState.data = { byDate: byDate, parental: pDoc.exists ? pDoc.data() : null };
         renderActivityDetail();
+        if (uSnap.metadata && uSnap.metadata.fromCache) {
+            const w2 = mkEl('div', 'activity-warning', '⚠️ Datos guardados en este dispositivo: no hay conexión con el servidor, puede no estar al día.');
+            root.insertBefore(w2, root.firstChild);
+        }
     } catch (e) {
-        root.textContent = 'No se pudo cargar la actividad: ' + e.message;
+        showActivityError(e, () => showActivityDetail(uid));
     }
 }
 
@@ -3677,7 +3712,7 @@ async function enableParental(uid) {
 }
 async function onParentalButtonClick(uid) {
     try {
-        const pw = await db.collection('parentalSettings').doc('main').get();
+        const pw = await getDocRetry(db.collection('parentalSettings').doc('main'));
         if (!pw.exists) {
             activityState.ui.creatingPw = true;
             renderActivityDetail();
@@ -3685,7 +3720,7 @@ async function onParentalButtonClick(uid) {
         }
         await enableParental(uid);
     } catch (e) {
-        activityState.ui.msg = 'Error: ' + e.message;
+        activityState.ui.msg = activityErrorText(e);
         renderActivityDetail();
     }
 }
