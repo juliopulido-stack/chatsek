@@ -20,7 +20,7 @@ try {
             new firebase.appCheck.ReCaptchaV3Provider('6LdyqYMsAAAAAPjGQD-PSjuIjarpCBXO-E-sw9sW'),
             true
         );
-        console.log("ChatSEK v3.4.17 - App Check activado.");
+        console.log("ChatSEK v3.4.18 - App Check activado.");
     }
 } catch (e) {
     console.error("App Check error:", e.message);
@@ -501,6 +501,7 @@ async function handleUserLogin(user) {
     requestNotificationPermission();
     presenceHeartbeat(); // el latido periódico (más abajo) mantiene el "en línea" mientras se ve el chat
     startParentalWatch(); // v3.4.16: control parental (tiempo y horario) si el SuperAdmin lo ha activado
+    startTimeRequestsWatch(); // v3.4.18: el SuperAdmin ve aquí las solicitudes de más tiempo
 }
 
 // --- Inactivity Logic ---
@@ -647,6 +648,7 @@ function showLoginScreen() {
     if (unsubscribeGroups) unsubscribeGroups();
     groupsListenerActive = false;
     stopParentalWatch();
+    stopTimeRequestsWatch();
     lastUsageTick = 0;
     setPasswordVisible(false); // la contraseña vuelve a ocultarse al cerrar sesión
     chatScreen.classList.remove('active');
@@ -3399,8 +3401,18 @@ async function trackUsage() {
 let parentalData = null;
 let parentalLocked = false;
 let parentalTimer = null;
+let parentalUnsub = null;       // v3.4.18: escucha en directo los cambios que hace el SuperAdmin (sin esperar)
+let myRequestUnsub = null;      // v3.4.18: escucha si su solicitud de más tiempo sigue pendiente
+let myTimeRequestPending = false;
 let parentalWarnedKey = '';
+const TIME_WARNING_SECONDS = 15 * 60; // aviso "te quedan 15 minutos"
 
+function applyParentalSnapshot(snap) {
+    // Un dato "viejo" guardado en el dispositivo que dice "no existe" no sirve: se espera al del servidor
+    if (snap && snap.metadata && snap.metadata.fromCache && !snap.exists) return;
+    parentalData = snap && snap.exists ? snap.data() : null;
+    checkParentalLimits();
+}
 async function refreshParental() {
     if (!auth.currentUser) return;
     try {
@@ -3414,41 +3426,62 @@ async function refreshParental() {
 async function startParentalWatch() {
     stopParentalWatch();
     if (!auth.currentUser || !currentUserData || currentUserData.role === 'super_admin') return;
+    const uid = auth.currentUser.uid;
     usageTodayKey = dateKey();
     usageTodaySeconds = 0;
     try {
-        const ud = await db.collection('usage').doc(auth.currentUser.uid + '_' + usageTodayKey).get();
+        const ud = await db.collection('usage').doc(uid + '_' + usageTodayKey).get();
         if (ud.exists) usageTodaySeconds = ud.data().seconds || 0;
     } catch (e) { /* sin dato previo */ }
     await refreshParental();
-    parentalTimer = setInterval(refreshParental, 30000);
+    if (!auth.currentUser) return;
+    parentalTimer = setInterval(refreshParental, 30000); // red de seguridad; lo normal es el aviso en directo de abajo
+    try {
+        parentalUnsub = db.collection('parental').doc(uid).onSnapshot(applyParentalSnapshot, (e) => console.warn('Control parental en directo:', e.message));
+    } catch (e) { /* queda el sondeo cada 30 s */ }
+    try {
+        myRequestUnsub = db.collection('timeRequests').doc(uid).onSnapshot((snap) => {
+            myTimeRequestPending = !!(snap && snap.exists);
+            refreshRequestButtons();
+        }, (e) => console.warn('Solicitud de tiempo:', e.message));
+    } catch (e) { /* sin estado de la solicitud */ }
 }
 function stopParentalWatch() {
     clearInterval(parentalTimer);
     parentalTimer = null;
+    if (parentalUnsub) { try { parentalUnsub(); } catch (e) { } parentalUnsub = null; }
+    if (myRequestUnsub) { try { myRequestUnsub(); } catch (e) { } myRequestUnsub = null; }
+    myTimeRequestPending = false;
     parentalData = null;
+    hideTimeWarning();
     hideParentalLock();
 }
 function checkParentalLimits() {
-    if (!auth.currentUser || !currentUserData || currentUserData.role === 'super_admin') { hideParentalLock(); return; }
-    if (!parentalData || parentalData.enabled === false) { hideParentalLock(); return; }
+    if (!auth.currentUser || !currentUserData || currentUserData.role === 'super_admin') { hideParentalLock(); hideTimeWarning(); return; }
+    if (!parentalData || parentalData.enabled === false) { hideParentalLock(); hideTimeWarning(); return; }
     const now = new Date();
     const key = dateKey(now);
     if (key !== usageTodayKey) { usageTodayKey = key; usageTodaySeconds = 0; }
     const mins = now.getHours() * 60 + now.getMinutes();
     const from = timeToMin(parentalData.from), to = timeToMin(parentalData.to);
     if (from !== null && to !== null && (mins < from || mins >= to)) {
+        hideTimeWarning();
         showParentalLock('window');
         return;
     }
     const limit = parentalData.limits ? parentalData.limits[String(now.getDay())] : undefined;
     if (typeof limit === 'number') {
         const left = limit * 60 - usageTodaySeconds;
-        if (left <= 0) { showParentalLock('time'); return; }
-        if (left <= 300 && parentalWarnedKey !== key) {
-            parentalWarnedKey = key;
-            showToast('⏳ Te quedan ' + Math.max(1, Math.ceil(left / 60)) + ' min de chat hoy', 5000);
+        if (left <= 0) { hideTimeWarning(); showParentalLock('time'); return; }
+        if (left <= TIME_WARNING_SECONDS) {
+            const wk = key + '|' + limit; // si le amplían o reducen el tiempo, vuelve a avisar
+            if (parentalWarnedKey !== wk) { parentalWarnedKey = wk; showTimeWarning(left); }
+            else if (timeWarningVisible()) updateTimeWarningText(left);
+        } else {
+            hideTimeWarning();
         }
+    } else {
+        hideTimeWarning();
     }
     hideParentalLock();
 }
@@ -3460,13 +3493,16 @@ function showParentalLock(reason) {
         el = document.createElement('div');
         el.id = 'parental-lock';
         el.innerHTML = '<div class="parental-lock-card"><div class="pl-icon"></div><h2 class="pl-title"></h2><p class="pl-text"></p>' +
-            '<button type="button" class="btn-login pl-retry">Volver a comprobar</button>' +
+            '<button type="button" class="btn-login pl-request time-request-btn"></button>' +
+            '<button type="button" class="btn-secondary pl-retry">Volver a comprobar</button>' +
             '<button type="button" class="btn-secondary pl-logout">Cerrar sesión</button></div>';
         document.body.appendChild(el);
         el.querySelector('.pl-retry').addEventListener('click', () => { refreshParental(); });
         el.querySelector('.pl-logout').addEventListener('click', () => { btnLogout.click(); });
+        el.querySelector('.pl-request').addEventListener('click', (ev) => onTimeRequestClick(ev.currentTarget.dataset.reason || 'time', ev.currentTarget));
     }
     const icon = el.querySelector('.pl-icon'), title = el.querySelector('.pl-title'), text = el.querySelector('.pl-text');
+    el.querySelector('.pl-request').dataset.reason = reason === 'window' ? 'window' : 'time';
     if (reason === 'window') {
         icon.textContent = '🌙';
         title.textContent = 'Ahora no es hora de chatear';
@@ -3477,11 +3513,85 @@ function showParentalLock(reason) {
         text.textContent = 'Ya has usado todo tu tiempo de chat de hoy. ¡Mañana podrás volver!';
     }
     el.style.display = 'flex';
+    refreshRequestButtons();
 }
 function hideParentalLock() {
     parentalLocked = false;
     const el = document.getElementById('parental-lock');
     if (el) el.style.display = 'none';
+}
+
+// ─── v3.4.18: aviso de "te quedan 15 minutos" y solicitud de más tiempo ───
+function ensureTimeWarning() {
+    let el = document.getElementById('time-warning');
+    if (!el) {
+        el = document.createElement('div');
+        el.id = 'time-warning';
+        el.innerHTML = '<button type="button" class="tw-close" title="Cerrar">✕</button><div class="tw-text"></div>' +
+            '<button type="button" class="btn-login tw-request time-request-btn"></button>';
+        document.body.appendChild(el);
+        el.querySelector('.tw-close').addEventListener('click', hideTimeWarning);
+        el.querySelector('.tw-request').addEventListener('click', (ev) => onTimeRequestClick('warning', ev.currentTarget));
+    }
+    return el;
+}
+function timeWarningText(leftSeconds) {
+    const m = Math.max(1, Math.ceil(leftSeconds / 60));
+    return '⏳ Te quedan ' + m + (m === 1 ? ' minuto' : ' minutos') + ' de uso';
+}
+function showTimeWarning(leftSeconds) {
+    const el = ensureTimeWarning();
+    el.querySelector('.tw-text').textContent = timeWarningText(leftSeconds);
+    el.style.display = 'flex';
+    refreshRequestButtons();
+    try { playNotificationSound(true); } catch (e) { }
+}
+function updateTimeWarningText(leftSeconds) {
+    const el = document.getElementById('time-warning');
+    if (el) el.querySelector('.tw-text').textContent = timeWarningText(leftSeconds);
+}
+function timeWarningVisible() {
+    const el = document.getElementById('time-warning');
+    return !!el && el.style.display !== 'none';
+}
+function hideTimeWarning() {
+    const el = document.getElementById('time-warning');
+    if (el) el.style.display = 'none';
+}
+function refreshRequestButtons() {
+    document.querySelectorAll('.time-request-btn').forEach((b) => {
+        if (myTimeRequestPending) {
+            b.textContent = '✅ SOLICITUD ENVIADA CON ÉXITO';
+            b.disabled = true;
+            b.classList.add('sent');
+        } else {
+            b.textContent = '⏱️ Solicitar más tiempo';
+            b.disabled = false;
+            b.classList.remove('sent');
+        }
+    });
+}
+async function sendTimeRequest(reason) {
+    const write = db.collection('timeRequests').doc(auth.currentUser.uid).set({
+        uid: auth.currentUser.uid,
+        name: String((currentUserData && currentUserData.name) || '').slice(0, 80),
+        reason: reason,
+        createdAt: firebase.firestore.FieldValue.serverTimestamp()
+    });
+    // Si en 10 segundos el servidor no confirma, se avisa (la solicitud se enviará sola cuando vuelva la conexión)
+    await Promise.race([write, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 10000))]);
+}
+async function onTimeRequestClick(reason, btn) {
+    if (!auth.currentUser || myTimeRequestPending) return;
+    btn.disabled = true;
+    btn.textContent = 'Enviando…';
+    try {
+        await sendTimeRequest(reason);
+        myTimeRequestPending = true;
+    } catch (e) {
+        showToast('No se pudo enviar la solicitud. Comprueba tu internet e inténtalo otra vez.', 4000);
+    }
+    refreshRequestButtons();
 }
 
 // ─── Contraseña del control parental (se guarda solo un resumen cifrado, nunca la contraseña) ───
@@ -3498,16 +3608,19 @@ async function hashParentalPassword(pw, saltHex) {
         { name: 'PBKDF2', salt: hexToBytes(saltHex), iterations: 100000, hash: 'SHA-256' }, key, 256);
     return bytesToHex(new Uint8Array(bits));
 }
-async function createParentalPassword(pw) {
+// v3.4.18: cada persona con control parental tiene SU PROPIA contraseña (parentalSettings/{uid}).
+// La contraseña única antigua (parentalSettings/main) solo se usa para quitar el control a quien ya lo tenía antes.
+async function createParentalPassword(uid, pw) {
     const salt = bytesToHex(window.crypto.getRandomValues(new Uint8Array(16)));
     const hash = await hashParentalPassword(pw, salt);
-    await db.collection('parentalSettings').doc('main').set({
+    await db.collection('parentalSettings').doc(uid).set({
         salt: salt, hash: hash, iterations: 100000,
         createdAt: firebase.firestore.FieldValue.serverTimestamp()
     });
 }
-async function verifyParentalPassword(pw) {
-    const d = await getDocRetry(db.collection('parentalSettings').doc('main'));
+async function verifyParentalPassword(uid, pw) {
+    let d = await getDocRetry(db.collection('parentalSettings').doc(uid));
+    if (!d.exists) d = await getDocRetry(db.collection('parentalSettings').doc('main')); // contraseña antigua compartida
     if (!d.exists) return false;
     const v = d.data();
     return (await hashParentalPassword(pw, v.salt)) === v.hash;
@@ -3617,6 +3730,7 @@ async function showActivityList(quiet) {
             left.appendChild(img);
             left.appendChild(mkEl('span', 'activity-name-text', u.name));
             if (guarded.has(u.uid)) { const s = mkEl('span', 'activity-shield', '🛡️'); s.title = 'Control parental activo'; left.appendChild(s); }
+            if (timeRequests[u.uid]) { const rq = mkEl('span', 'activity-request', '⏱️ pide tiempo'); left.appendChild(rq); }
             row.appendChild(left);
             row.appendChild(mkEl('div', 'activity-time', formatDuration(secs[u.uid] || 0)));
             const open = () => showActivityDetail(u.uid);
@@ -3677,6 +3791,7 @@ function renderActivityDetail() {
 
     const card = mkEl('div', 'activity-card');
     card.appendChild(mkEl('h3', 'activity-username', user.name));
+    if (timeRequests[uid]) card.appendChild(mkEl('div', 'activity-request-note', '⏱️ ' + user.name + ' ' + (REQUEST_REASONS[timeRequests[uid].reason] || 'pide más tiempo') + '. Al cambiarle el tiempo o el horario, la solicitud desaparece.'));
     renderParentalSection(card, uid, parental, byDate);
 
     const today = new Date();
@@ -3696,33 +3811,139 @@ function renderActivityDetail() {
     root.appendChild(card);
 }
 
+// v3.4.18: al guardar, la pantalla se actualiza AL INSTANTE y el guardado va por detrás (si falla, se vuelve a lo real)
 async function saveParentalFields(uid, fields) {
-    await db.collection('parental').doc(uid).update(Object.assign({ updatedAt: firebase.firestore.FieldValue.serverTimestamp() }, fields));
-    await showActivityDetail(uid, true);
+    const d = activityState.data;
+    if (d && d.parental) {
+        const p = Object.assign({}, d.parental, { limits: Object.assign({}, d.parental.limits || {}) });
+        Object.keys(fields).forEach((k) => {
+            if (k.indexOf('limits.') === 0) p.limits[k.slice(7)] = fields[k]; else p[k] = fields[k];
+        });
+        d.parental = p;
+        renderActivityDetail();
+    }
+    try {
+        await db.collection('parental').doc(uid).update(Object.assign({ updatedAt: firebase.firestore.FieldValue.serverTimestamp() }, fields));
+    } catch (e) {
+        await showActivityDetail(uid, true).catch(() => { });
+        throw e;
+    }
+    clearTimeRequest(uid); // al darle tiempo, su solicitud queda atendida y desaparece
 }
 async function enableParental(uid) {
     const limits = {};
     for (let i = 0; i < 7; i++) limits[String(i)] = 60;
-    await db.collection('parental').doc(uid).set({
-        enabled: true, limits: limits, from: '08:00', to: '21:00',
-        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-    });
+    const data = { enabled: true, limits: limits, from: '08:00', to: '21:00' };
     activityState.ui = defaultActivityUi();
-    await showActivityDetail(uid, true);
-}
-async function onParentalButtonClick(uid) {
+    if (activityState.data) activityState.data.parental = Object.assign({}, data);
+    renderActivityDetail();
     try {
-        const pw = await getDocRetry(db.collection('parentalSettings').doc('main'));
-        if (!pw.exists) {
-            activityState.ui.creatingPw = true;
-            renderActivityDetail();
-            return;
-        }
-        await enableParental(uid);
+        await db.collection('parental').doc(uid).set(Object.assign({ updatedAt: firebase.firestore.FieldValue.serverTimestamp() }, data));
     } catch (e) {
-        activityState.ui.msg = activityErrorText(e);
-        renderActivityDetail();
+        await showActivityDetail(uid, true).catch(() => { });
+        throw e;
     }
+}
+function onParentalButtonClick(uid) {
+    // Cada persona necesita su propia contraseña: siempre se pide crearla al activar
+    activityState.ui.creatingPw = true;
+    activityState.ui.msg = '';
+    renderActivityDetail();
+}
+
+// ─── v3.4.18: solicitudes de más tiempo (las ve y atiende solo el SuperAdmin) ───
+let timeRequestsUnsub = null;
+let timeRequestsReady = false;
+const timeRequests = {};
+const REQUEST_REASONS = {
+    time: 'se ha quedado sin tiempo y pide más',
+    window: 'quiere chatear fuera de su horario',
+    warning: 'está a punto de quedarse sin tiempo y pide más'
+};
+function requestMillis(r) { return r && r.createdAt && typeof r.createdAt.toMillis === 'function' ? r.createdAt.toMillis() : 0; }
+function requestName(uid) {
+    const u = getUserById(uid);
+    return (u && u.name) || (timeRequests[uid] && timeRequests[uid].name) || 'Alguien';
+}
+function startTimeRequestsWatch() {
+    stopTimeRequestsWatch();
+    if (!isSuperAdminNow()) return;
+    timeRequestsReady = false;
+    try {
+        timeRequestsUnsub = db.collection('timeRequests').onSnapshot((snap) => {
+            snap.docChanges().forEach((c) => {
+                if (c.type === 'removed') { delete timeRequests[c.doc.id]; return; }
+                const isNew = !timeRequests[c.doc.id];
+                timeRequests[c.doc.id] = c.doc.data();
+                if (isNew && timeRequestsReady) {
+                    try { playNotificationSound(true); } catch (e) { }
+                    showToast('⏱️ ' + requestName(c.doc.id) + ' pide más tiempo', 5000);
+                }
+            });
+            timeRequestsReady = true;
+            renderTimeRequests();
+        }, (e) => console.warn('Solicitudes de tiempo:', e.message));
+    } catch (e) { console.warn('Solicitudes de tiempo:', e.message); }
+}
+function stopTimeRequestsWatch() {
+    if (timeRequestsUnsub) { try { timeRequestsUnsub(); } catch (e) { } timeRequestsUnsub = null; }
+    Object.keys(timeRequests).forEach((k) => delete timeRequests[k]);
+    timeRequestsReady = false;
+    renderTimeRequests();
+}
+function updateActivityTabBadge() {
+    const b = document.getElementById('admin-tab-activity-btn');
+    if (!b) return;
+    const n = Object.keys(timeRequests).length;
+    b.textContent = '⏱️ Actividad' + (n ? ' (' + n + ')' : '');
+}
+function renderTimeRequests() {
+    updateActivityTabBadge();
+    // Si se está viendo la ficha de ese usuario, su aviso de solicitud aparece/desaparece al momento
+    try {
+        const au = activityState.uid, ui = activityState.ui;
+        if (activityState.view === 'detail' && au && activityState.data && adminModal.classList.contains('active')) {
+            const has = !!document.querySelector('.activity-request-note');
+            if (has && !timeRequests[au]) { document.querySelector('.activity-request-note').remove(); }
+            else if (!has && timeRequests[au] && ui && !ui.customOpen && !ui.windowOpen && !ui.removeOpen && !ui.creatingPw) renderActivityDetail();
+        }
+    } catch (e) { /* solo adorno */ }
+    const ids = Object.keys(timeRequests).sort((a, b) => requestMillis(timeRequests[a]) - requestMillis(timeRequests[b]));
+    let box = document.getElementById('time-requests');
+    if (!isSuperAdminNow() || ids.length === 0) { if (box) { box.innerHTML = ''; box.style.display = 'none'; } return; }
+    if (!box) { box = document.createElement('div'); box.id = 'time-requests'; document.body.appendChild(box); }
+    box.innerHTML = '';
+    box.style.display = 'flex';
+    ids.forEach((uid) => {
+        const r = timeRequests[uid];
+        const item = mkEl('div', 'time-request-item');
+        item.tabIndex = 0;
+        const body = mkEl('div', 'tr-body');
+        const line = mkEl('div', 'tr-line');
+        line.appendChild(mkEl('strong', 'tr-name', requestName(uid)));
+        line.appendChild(mkEl('span', 'tr-text', ' ' + (REQUEST_REASONS[r.reason] || 'pide más tiempo')));
+        body.appendChild(line);
+        body.appendChild(mkEl('div', 'tr-hint', 'Toca aquí para darle tiempo'));
+        const x = mkEl('button', 'tr-dismiss', '✕');
+        x.type = 'button'; x.title = 'Descartar';
+        x.addEventListener('click', (e) => { e.stopPropagation(); dismissTimeRequest(uid); });
+        item.addEventListener('click', () => openTimeRequest(uid));
+        item.addEventListener('keydown', (e) => { if (e.key === 'Enter') openTimeRequest(uid); });
+        item.appendChild(body); item.appendChild(x);
+        box.appendChild(item);
+    });
+}
+function openTimeRequest(uid) {
+    if (!adminModal.classList.contains('active')) btnAdminPanel.click();
+    showAdminTab('activity');
+    showActivityDetail(uid);
+}
+function dismissTimeRequest(uid) {
+    db.collection('timeRequests').doc(uid).delete().catch((e) => console.warn('No se pudo descartar:', e.message));
+}
+function clearTimeRequest(uid) {
+    if (!timeRequests[uid]) return;
+    dismissTimeRequest(uid);
 }
 
 function renderParentalSection(container, uid, parental, byDate) {
@@ -3732,8 +3953,9 @@ function renderParentalSection(container, uid, parental, byDate) {
 
     if (!enabled) {
         if (ui.creatingPw) {
-            sec.appendChild(mkEl('h4', 'parental-title', 'Crea tu contraseña de control parental'));
-            sec.appendChild(mkEl('p', 'parental-help', 'La necesitarás para quitar el control parental. Guárdala bien.'));
+            const pname = (getUserById(uid) || { name: 'este usuario' }).name;
+            sec.appendChild(mkEl('h4', 'parental-title', 'Crea la contraseña de control parental de ' + pname));
+            sec.appendChild(mkEl('p', 'parental-help', 'Cada persona tiene la suya. La necesitarás para quitarle el control parental a ' + pname + '. Guárdala bien.'));
             const p1 = mkEl('input'); p1.type = 'password'; p1.placeholder = 'Contraseña (mínimo 4 caracteres)'; p1.autocomplete = 'new-password';
             const p2 = mkEl('input'); p2.type = 'password'; p2.placeholder = 'Repite la contraseña'; p2.autocomplete = 'new-password';
             const msg = mkEl('div', 'parental-msg');
@@ -3744,7 +3966,7 @@ function renderParentalSection(container, uid, parental, byDate) {
                 if (p1.value !== p2.value) { msg.textContent = 'Las contraseñas no coinciden.'; return; }
                 try {
                     ok.disabled = true;
-                    await createParentalPassword(p1.value);
+                    await createParentalPassword(uid, p1.value);
                     await enableParental(uid);
                 } catch (e) { ok.disabled = false; msg.textContent = 'Error: ' + e.message; }
             });
@@ -3852,14 +4074,16 @@ function renderParentalSection(container, uid, parental, byDate) {
     sec.appendChild(rBtn);
     if (ui.removeOpen) {
         const row = mkEl('div', 'parental-inline');
-        const pw = mkEl('input'); pw.type = 'password'; pw.placeholder = 'Tu contraseña de control parental'; pw.autocomplete = 'off';
+        const pw = mkEl('input'); pw.type = 'password'; pw.placeholder = 'Contraseña de control parental de esta persona'; pw.autocomplete = 'off';
         const ok = mkEl('button', 'parental-remove', 'Confirmar'); ok.type = 'button';
         const msg = mkEl('div', 'parental-msg');
         ok.addEventListener('click', async () => {
             try {
                 ok.disabled = true;
-                if (!(await verifyParentalPassword(pw.value))) { ok.disabled = false; msg.textContent = 'Contraseña incorrecta.'; return; }
+                if (!(await verifyParentalPassword(uid, pw.value))) { ok.disabled = false; msg.textContent = 'Contraseña incorrecta.'; return; }
                 await db.collection('parental').doc(uid).delete();
+                try { await db.collection('parentalSettings').doc(uid).delete(); } catch (e2) { /* sin contraseña propia (cuenta antigua) */ }
+                clearTimeRequest(uid);
                 activityState.ui = defaultActivityUi();
                 await showActivityDetail(uid, true);
             } catch (e) { ok.disabled = false; msg.textContent = 'Error: ' + e.message; }
