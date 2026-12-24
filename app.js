@@ -20,7 +20,7 @@ try {
             new firebase.appCheck.ReCaptchaV3Provider('6LdyqYMsAAAAAPjGQD-PSjuIjarpCBXO-E-sw9sW'),
             true
         );
-        console.log("ChatSEK v3.4.21 - App Check activado.");
+        console.log("ChatSEK v3.4.22 - App Check activado.");
     }
 } catch (e) {
     console.error("App Check error:", e.message);
@@ -43,12 +43,84 @@ function escapeHtml(str) {
         .replace(/'/g, '&#x27;');
 }
 
+// ─── Privacy & SHA-256 Email Hash Helper ────────────────────────────────────
+function sha256FallbackHex(bytes) {
+    const K = [
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+    ];
+    const H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    const l = bytes.length;
+    const bitLen = l * 8;
+    const paddedLen = Math.ceil((l + 9) / 64) * 64;
+    const buf = new Uint8Array(paddedLen);
+    buf.set(bytes);
+    buf[l] = 0x80;
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+    dv.setUint32(paddedLen - 4, bitLen >>> 0, false);
+    const w = new Uint32Array(64);
+    const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+    for (let i = 0; i < paddedLen; i += 64) {
+        for (let t = 0; t < 16; t++) w[t] = dv.getUint32(i + t * 4, false);
+        for (let t = 16; t < 64; t++) {
+            const s0 = rotr(w[t - 15], 7) ^ rotr(w[t - 15], 18) ^ (w[t - 15] >>> 3);
+            const s1 = rotr(w[t - 2], 17) ^ rotr(w[t - 2], 19) ^ (w[t - 2] >>> 10);
+            w[t] = (w[t - 16] + s0 + w[t - 7] + s1) >>> 0;
+        }
+        let [a, b, c, d, e, f, g, h] = H;
+        for (let t = 0; t < 64; t++) {
+            const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const ch = (e & f) ^ (~e & g);
+            const temp1 = (h + S1 + ch + K[t] + w[t]) >>> 0;
+            const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const maj = (a & b) ^ (a & c) ^ (b & c);
+            const temp2 = (S0 + maj) >>> 0;
+            h = g; g = f; f = e; e = (d + temp1) >>> 0;
+            d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+        }
+        H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+        H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+    }
+    return H.map(x => x.toString(16).padStart(8, '0')).join('');
+}
+
+async function sha256Hex(str) {
+    const normalized = String(str || '').trim().toLowerCase();
+    if (!normalized) return '';
+    const bytes = new TextEncoder().encode(normalized);
+    if (window.crypto && window.crypto.subtle) {
+        const buf = await window.crypto.subtle.digest('SHA-256', bytes);
+        return Array.from(new Uint8Array(buf)).map(x => x.toString(16).padStart(2, '0')).join('');
+    }
+    return sha256FallbackHex(bytes);
+}
+
+// Nunca exponer email ni contraseña en objetos de usuario en memoria
+function sanitizeUserObject(uid, raw) {
+    const clean = Object.assign({}, raw || {});
+    delete clean.email;
+    delete clean.password;
+    clean.uid = uid;
+    return clean;
+}
+
 // State
 let currentUserData = null;
 let activeChatUser = null;
 let allMessages = [];
 let allUsers = [];
 let allGroups = [];
+let allInvitations = [];
+let acceptedContactUids = new Set();
+let invitationsListenerReady = false;
+const seenInvitationStates = new Map();
 let myStream = null;
 let currentCallId = null;
 let isAudioOnlyCall = false;
@@ -607,17 +679,19 @@ async function openUnblockChat() {
         const superSnap = await db.collection('users').where('role', '==', 'super_admin').get();
         const superIds = [];
         superSnap.forEach(d => {
-            const data = d.data();
+            const data = sanitizeUserObject(d.id, d.data());
             superIds.push(d.id);
-            unblockUsersCache[d.id] = getDisplayName({ uid: d.id, ...data });
+            unblockUsersCache[d.id] = getDisplayName(data);
         });
         unblockUsersCache[uid] = displayAlias;
 
         const memberIds = Array.from(new Set([uid, ...superIds]));
         const groupRef = db.collection('groups').doc(gid);
-        const groupDoc = await groupRef.get();
+        // Consultar por members en lugar de groupRef.get() para evitar permission-denied si el doc aún no existe
+        const myGroupsSnap = await db.collection('groups').where('members', 'array-contains', uid).get();
+        const existingDoc = myGroupsSnap.docs.find(d => d.id === gid);
 
-        if (!groupDoc.exists) {
+        if (!existingDoc) {
             await groupRef.set({
                 name: groupName,
                 members: memberIds,
@@ -627,7 +701,7 @@ async function openUnblockChat() {
                 createdAt: firebase.firestore.FieldValue.serverTimestamp()
             });
         } else {
-            const existing = groupDoc.data() || {};
+            const existing = existingDoc.data() || {};
             const mergedMembers = Array.from(new Set([...(existing.members || []), ...memberIds]));
             await groupRef.update({
                 name: groupName,
@@ -770,10 +844,11 @@ async function handleUserLogin(user) {
                 return;
             }
         } catch (eGone) { console.warn("No se pudo comprobar deletedUsers:", eGone.message); }
-        const name = user.email.split('@')[0];
+        const name = (user.email ? user.email.split('@')[0] : '') || 'Usuario';
+        const myEmailHash = user.email ? await sha256Hex(user.email) : '';
         currentUserData = {
             uid: user.uid,
-            email: user.email,
+            emailHash: myEmailHash,
             name: name,
             role: "usuario",
             status: "online",
@@ -783,7 +858,24 @@ async function handleUserLogin(user) {
         };
         await userDocRef.set(currentUserData);
     } else {
-        currentUserData = { uid: user.uid, ...doc.data() };
+        const rawData = doc.data() || {};
+        const myEmailHash = user.email ? await sha256Hex(user.email) : '';
+        const needsEmailCleanup = ('email' in rawData) || ('password' in rawData) || (myEmailHash && rawData.emailHash !== myEmailHash);
+        currentUserData = sanitizeUserObject(user.uid, rawData);
+        if (myEmailHash) currentUserData.emailHash = myEmailHash;
+
+        // Borra email en texto plano de Firestore y guarda solo su huella SHA-256
+        if (needsEmailCleanup && myEmailHash) {
+            try {
+                await userDocRef.update({
+                    emailHash: myEmailHash,
+                    email: firebase.firestore.FieldValue.delete(),
+                    password: firebase.firestore.FieldValue.delete()
+                });
+            } catch (eMig) {
+                console.warn("No se pudo limpiar email en Firestore:", eMig.message);
+            }
+        }
 
         // Assign phone number if missing (migration)
         if (!currentUserData.phoneNumber) {
@@ -951,6 +1043,12 @@ window.addEventListener('beforeunload', (event) => {
 function showLoginScreen() {
     currentUserData = null;
     activeChatUser = null;
+    allUsers = [];
+    allGroups = [];
+    allInvitations = [];
+    acceptedContactUids = new Set();
+    invitationsListenerReady = false;
+    seenInvitationStates.clear();
     if (unsubscribeMessages) unsubscribeMessages();
     if (unsubscribeUsers) unsubscribeUsers();
     if (unsubscribeGroups) unsubscribeGroups();
@@ -992,7 +1090,7 @@ function showChatScreen() {
     const displayName = getDisplayName(currentUserData);
     myProfileImg.src = getAvatarUrl(currentUserData, '00a884', 100);
     const roleClass = `role-${currentUserData.role}`;
-    currentUserName.innerHTML = `${displayName} <span class="role-badge ${roleClass}">${currentUserData.role}</span>`;
+    currentUserName.innerHTML = `${escapeHtml(displayName)} <span class="role-badge ${roleClass}">${escapeHtml(currentUserData.role)}</span>`;
 
     btnAdminPanel.style.display = (currentUserData.role === 'admin' || currentUserData.role === 'super_admin') ? 'block' : 'none';
 
@@ -1008,6 +1106,10 @@ btnVoiceCall.addEventListener('click', () => startCall(true));
 function startCall(audioOnly, isReceiver = false, remoteUser = null) {
     const targetUser = isReceiver ? remoteUser : activeChatUser;
     if (!targetUser) return;
+    if (!targetUser.isGroup && !isAcceptedContact(targetUser.uid)) {
+        showToast('Primero debéis aceptar la invitación para hablar o llamar.', 3500);
+        return;
+    }
 
     // Verify Jitsi library availability
     if (typeof JitsiMeetExternalAPI === 'undefined') {
@@ -1121,6 +1223,7 @@ btnEndCall.addEventListener('click', endCall);
 
 function handleIncomingCall(msg) {
     if (processedCallIds.has(msg.id)) return;
+    if (!msg.groupId && !isAcceptedContact(msg.senderId)) return;
     processedCallIds.add(msg.id);
 
     const caller = allUsers.find(u => u.uid === msg.senderId);
@@ -1164,11 +1267,16 @@ function resetAdminForm() {
     adminFormTitle.textContent = "Crear Nuevo Usuario";
     adminFormSubmit.textContent = "Registrar Usuario";
     adminFormCancel.style.display = "none";
-    document.getElementById('new-user-email').disabled = false;
+    const emailField = document.getElementById('new-user-email');
+    emailField.style.display = '';
+    emailField.disabled = false;
+    emailField.required = true;
     const aliasField = document.getElementById('new-user-alias');
     if (aliasField) aliasField.value = '';
     const resetBox = document.getElementById('edit-password-reset-box');
     if (resetBox) resetBox.style.display = 'none';
+    const resetBtn = document.getElementById('btn-admin-send-reset');
+    if (resetBtn) resetBtn.style.display = 'none';
     passwordContainer.style.display = "block";
     newUserPassword.required = true;
     newUserPassword.type = "password";
@@ -1226,13 +1334,14 @@ function renderAdminUserList() {
         actions += `</div>`;
 
         const disabledBadge = isDisabled ? `<span class="role-badge" style="background:#f43f5e;">desactivado</span>` : '';
+        const selfTag = isSelf ? ` <span style="font-size:12px;color:var(--text-secondary)">(tú)</span>` : '';
         const aliasBadge = (user.alias && user.alias.trim())
             ? ` <span style="font-size:12px;color:var(--primary-dark);">(${escapeHtml(user.alias.trim())})</span>`
             : '';
 
         item.innerHTML = `
             <div>
-                <strong>${escapeHtml(user.name)}</strong>${aliasBadge} <span style="font-size:12px;color:var(--text-secondary)">(${escapeHtml(user.email)})</span>
+                <strong>${escapeHtml(user.name)}</strong>${selfTag}${aliasBadge}
                 <span class="role-badge ${roleClass}">${escapeHtml(user.role)}</span>
                 ${disabledBadge}
             </div>
@@ -1255,19 +1364,29 @@ window.startEditUser = (uid) => {
     document.getElementById('new-user-name').value = user.name;
     const aliasField = document.getElementById('new-user-alias');
     if (aliasField) aliasField.value = user.alias || '';
-    document.getElementById('new-user-email').value = user.email;
-    document.getElementById('new-user-email').disabled = true;
+    const emailField = document.getElementById('new-user-email');
+    emailField.value = '';
+    emailField.required = false;
+    emailField.disabled = true;
+    emailField.style.display = 'none';
     document.getElementById('new-user-role').value = user.role;
 
-    // Firebase Auth no permite leer contraseñas existentes; se ofrece enviar enlace de restablecimiento.
+    // Nadie puede ver el correo ni la contraseña de otro usuario.
     passwordContainer.style.display = "none";
     newUserPassword.required = false;
     newUserPassword.value = "";
     const resetBox = document.getElementById('edit-password-reset-box');
     const resetBtn = document.getElementById('btn-admin-send-reset');
-    if (resetBox && resetBtn) {
-        resetBox.style.display = 'block';
-        resetBtn.dataset.email = user.email;
+    const privacyNote = document.getElementById('edit-privacy-note');
+    const isSelf = auth.currentUser && uid === auth.currentUser.uid;
+    if (resetBox) resetBox.style.display = 'block';
+    if (privacyNote) {
+        privacyNote.textContent = isSelf
+            ? 'Por seguridad, la contraseña no se muestra. Puedes enviarte un enlace a tu correo para cambiarla:'
+            : 'Por seguridad, nadie puede ver el correo ni la contraseña de otro usuario. Para cambiar su contraseña, debe pulsar «¿Has olvidado tu contraseña?» en el inicio.';
+    }
+    if (resetBtn) {
+        resetBtn.style.display = isSelf ? 'block' : 'none';
     }
 };
 
@@ -1275,13 +1394,12 @@ window.startEditUser = (uid) => {
     const resetBtn = document.getElementById('btn-admin-send-reset');
     if (!resetBtn) return;
     resetBtn.addEventListener('click', async () => {
-        const email = resetBtn.dataset.email;
-        if (!email) return;
+        if (!auth.currentUser || editingUserId !== auth.currentUser.uid || !auth.currentUser.email) return;
         const origHtml = resetBtn.innerHTML;
         resetBtn.disabled = true;
         resetBtn.textContent = 'Enviando enlace...';
         try {
-            const res = await sendPasswordReset(email, { silent: true });
+            const res = await sendPasswordReset(auth.currentUser.email, { silent: true });
             showToast(res.message, 5000);
         } finally {
             resetBtn.disabled = false;
@@ -1428,11 +1546,12 @@ adminCreateForm.addEventListener('submit', async (e) => {
                 }
             }
 
-            // Nunca se guarda la contraseña en Firestore.
+            // Nunca se guarda ni el correo en texto plano ni la contraseña en Firestore.
             try {
+                const emailHash = await sha256Hex(email);
                 const newUserDoc = {
                     uid: newUid,
-                    email: email,
+                    emailHash: emailHash,
                     name: name,
                     role: role,
                     status: "offline",
@@ -1444,7 +1563,7 @@ adminCreateForm.addEventListener('submit', async (e) => {
             } catch (e2) {
                 throw new Error("La cuenta de acceso se creó, pero no se pudo guardar su ficha (" + e2.message + "). Bórrala en Firebase → Authentication → Usuarios y vuelve a crearla.");
             }
-            alert("Usuario registrado: " + email);
+            alert("Usuario registrado con éxito.");
         }
         resetAdminForm();
     } catch (err) {
@@ -1470,7 +1589,7 @@ function setupUsersListener() {
         allUsers = [];
         snapshot.forEach(doc => {
             if (doc.id !== auth.currentUser.uid) {
-                const u = { uid: doc.id, ...doc.data() };
+                const u = sanitizeUserObject(doc.id, doc.data());
                 allUsers.push(u);
                 // Feature 1: no dependemos del reloj del otro dispositivo; anotamos CUÁNDO
                 // vimos cambiar su typingAt y lo damos por vigente unos segundos.
@@ -1478,7 +1597,8 @@ function setupUsersListener() {
                     typingSeenAt[u.uid] = Date.now();
                 }
             } else {
-                currentUserData = { uid: doc.id, ...doc.data() };
+                const nextSelf = sanitizeUserObject(doc.id, doc.data());
+                currentUserData = nextSelf;
                 // v3.4.21: aplicar bloqueo / desactivación y desbloqueo en tiempo real
                 const liveBlock = getBlockInfo(currentUserData);
                 if (liveBlock) {
@@ -1489,6 +1609,8 @@ function setupUsersListener() {
             }
         });
         renderContacts();
+        renderInvitationsBanner();
+        renderInviteModalLists();
         // Antes se re-suscribían los grupos en CADA cambio de presencia (muy pesado,
         // y con el indicador de escritura habría sido peor). Una sola vez basta:
         // el listener de grupos ya es en vivo.
@@ -1507,20 +1629,107 @@ function setupUsersListener() {
     });
 }
 
+function getContactPairDocId(uid1, uid2) {
+    return 'contact_' + [uid1, uid2].sort().join('_');
+}
+
+function isAcceptedContact(uid) {
+    return acceptedContactUids.has(uid);
+}
+
+function getAcceptedUsers() {
+    return allUsers.filter(u => acceptedContactUids.has(u.uid));
+}
+
+function getInviteOtherUid(inv) {
+    const myUid = auth.currentUser ? auth.currentUser.uid : '';
+    const list = inv.participants || inv.members || [];
+    return list.find(id => id && id !== myUid) || (inv.fromUid === myUid ? inv.toUid : inv.fromUid);
+}
+
+function getInvitePeerName(inv, uid) {
+    const u = allUsers.find(x => x.uid === uid);
+    if (u) return getDisplayName(u);
+    if (inv.fromUid === uid && inv.fromName) return inv.fromName;
+    if (inv.toUid === uid && inv.toName) return inv.toName;
+    return 'Usuario';
+}
+
+function closeActiveChatView() {
+    activeChatUser = null;
+    lastRenderedChatUid = null;
+    activeContactName.textContent = 'Selecciona un chat';
+    activeContactImg.src = '';
+    chatHeaderInfo.classList.remove('active');
+    chatHeaderText.classList.remove('active');
+    const ha = document.getElementById('chat-header-actions');
+    if (ha) ha.style.display = 'none';
+    chatInputArea.style.display = 'none';
+    welcomeMessage.style.display = '';
+    renderMessages();
+    if (window.innerWidth <= 768 && appContainer) {
+        appContainer.classList.remove('show-chat');
+    }
+}
+
+function rebuildAcceptedContacts() {
+    const myUid = auth.currentUser ? auth.currentUser.uid : '';
+    const nextAccepted = new Set();
+
+    allInvitations.forEach(inv => {
+        const otherUid = getInviteOtherUid(inv);
+        if (!otherUid) return;
+        const prevStatus = seenInvitationStates.get(inv.uid);
+        if (inv.inviteStatus === 'accepted') {
+            nextAccepted.add(otherUid);
+        }
+        if (invitationsListenerReady) {
+            const peerName = getInvitePeerName(inv, otherUid);
+            if (!prevStatus && inv.inviteStatus === 'pending' && inv.toUid === myUid) {
+                try { playNotificationSound(true); } catch (e) { }
+                showToast(`📩 ${peerName} te ha enviado una invitación para chatear`, 4500);
+            } else if (prevStatus === 'pending' && inv.inviteStatus === 'accepted' && inv.fromUid === myUid) {
+                try { playNotificationSound(true); } catch (e) { }
+                showToast(`🎉 ¡${peerName} aceptó tu invitación! Ya podéis chatear.`, 4500);
+            } else if (prevStatus === 'rejected' && inv.inviteStatus === 'pending' && inv.toUid === myUid) {
+                try { playNotificationSound(true); } catch (e) { }
+                showToast(`📩 ${peerName} te ha enviado una invitación para chatear`, 4500);
+            }
+        }
+        seenInvitationStates.set(inv.uid, inv.inviteStatus || '');
+    });
+
+    acceptedContactUids = nextAccepted;
+    invitationsListenerReady = true;
+
+    if (activeChatUser && !activeChatUser.isGroup && !isAcceptedContact(activeChatUser.uid)) {
+        closeActiveChatView();
+    }
+}
+
 function setupGroupsListener() {
     if (unsubscribeGroups) unsubscribeGroups();
     unsubscribeGroups = db.collection("groups")
         .where("members", "array-contains", auth.currentUser.uid)
         .onSnapshot((snapshot) => {
             allGroups = [];
+            allInvitations = [];
             snapshot.forEach(doc => {
-                allGroups.push({ uid: doc.id, ...doc.data(), isGroup: true });
+                const data = doc.data() || {};
+                if (data.isContactInvite === true) {
+                    allInvitations.push({ uid: doc.id, ...data });
+                } else {
+                    allGroups.push({ uid: doc.id, ...data, isGroup: true });
+                }
             });
+            rebuildAcceptedContacts();
             // Keep the group-messages listener (in setupMessagesListener) in sync
             // with the current list of groups the user belongs to.
             if (typeof window._resubscribeGroupMessages === 'function') {
                 window._resubscribeGroupMessages();
             }
+            renderInvitationsBanner();
+            renderInviteModalLists();
             renderContacts();
             if (activeChatUser && activeChatUser.isGroup) {
                 const updatedActive = allGroups.find(g => g.uid === activeChatUser.uid);
@@ -1598,7 +1807,7 @@ function setupMessagesListener() {
         // v3.4.20: un mensaje programado de otra persona no suena ni avisa hasta su hora
         if (typeof msg.scheduledFor === 'number' && msg.scheduledFor > Date.now() && msg.senderId !== uid) return;
         // Detect Incoming Call
-        if (msg.type === 'call' && msg.receiverId === uid) {
+        if (msg.type === 'call' && msg.receiverId === uid && !msg.groupId && isAcceptedContact(msg.senderId)) {
             const thirtySecondsAgo = Date.now() - 30000;
             if (msgTime > thirtySecondsAgo && isNew) {
                 handleIncomingCall(msg);
@@ -1607,7 +1816,7 @@ function setupMessagesListener() {
 
         // Browser notification for new messages (not from self, not calls)
         if (isNew && msg.senderId !== uid && msg.type !== 'call') {
-            const isDirectToMe = msg.receiverId === uid;
+            const isDirectToMe = !msg.groupId && msg.receiverId === uid && isAcceptedContact(msg.senderId);
             const isGroupWithMe = msg.groupId && allGroups.some(g => g.uid === msg.groupId);
 
             if (isDirectToMe || isGroupWithMe) {
@@ -1755,7 +1964,12 @@ function sendBrowserNotification(msg) {
     notification.onclick = () => {
         window.focus();
         notification.close();
-        if (sender) openChatWith(sender);
+        if (msg.groupId) {
+            const grp = allGroups.find(g => g.uid === msg.groupId);
+            if (grp) openChatWith(grp);
+        } else if (sender && isAcceptedContact(sender.uid)) {
+            openChatWith(sender);
+        }
     };
 
     // Auto-cerrar a los 5 segundos
@@ -1885,7 +2099,8 @@ btnLogout.addEventListener('click', async () => {
 
 function renderContacts(filter = '') {
     contactList.innerHTML = '';
-    let combined = [...allGroups, ...allUsers];
+    const acceptedUsers = getAcceptedUsers();
+    let combined = [...allGroups, ...acceptedUsers];
 
     const getLatestTimestamp = (entity) => {
         if (!auth.currentUser) return 0;
@@ -1908,13 +2123,37 @@ function renderContacts(filter = '') {
     const pinnedIds = currentUserData && currentUserData.pinnedChats ? currentUserData.pinnedChats : [];
 
     combined = combined.filter(u => {
-        if (pinnedIds.includes(u.uid)) return true;
         if (filter) {
             const nameToSearch = u.isGroup ? u.name : getDisplayName(u);
-            return nameToSearch.toLowerCase().includes(filter);
+            return String(nameToSearch || '').toLowerCase().includes(filter);
         }
-        return getLatestTimestamp(u) > 0 || !!getDraft(u.uid);
+        return true;
     });
+
+    if (combined.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'empty-contacts-box';
+        if (filter) {
+            empty.innerHTML = `
+                <i class="fas fa-search"></i>
+                <h3>Sin resultados</h3>
+                <p>No hay ningún chat ni contacto aceptado que coincida con esa búsqueda.</p>
+                <button type="button" class="btn-login" id="btn-empty-invite">+ Invitar por email</button>
+            `;
+        } else {
+            empty.innerHTML = `
+                <i class="fas fa-user-friends"></i>
+                <h3>No tienes contactos todavía</h3>
+                <p>Para empezar a chatear con alguien, introduce su email para enviarle una invitación. En cuanto la acepte aparecerá aquí.</p>
+                <button type="button" class="btn-login" id="btn-empty-invite">+ Añadir contacto por email</button>
+            `;
+        }
+        const emptyBtn = empty.querySelector('#btn-empty-invite');
+        if (emptyBtn) emptyBtn.addEventListener('click', openInviteModal);
+        contactList.appendChild(empty);
+        renderBirthdayBanner();
+        return;
+    }
 
     combined.sort((a, b) => {
         const aPinned = pinnedIds.includes(a.uid);
@@ -2020,26 +2259,8 @@ function renderContacts(filter = '') {
         });
 
         item.addEventListener('click', () => {
-            activeChatUser = entity;
-            document.querySelectorAll('.contact-item').forEach(el => el.classList.remove('active'));
+            openChatWith(entity);
             item.classList.add('active');
-            activeContactName.textContent = isGroup ? entity.name : getDisplayName(entity);
-            activeContactImg.src = avatar;
-            chatHeaderInfo.classList.add('active');
-            chatHeaderText.classList.add('active');
-            welcomeMessage.style.display = 'none';
-            chatInputArea.style.display = 'flex';
-            document.getElementById('chat-header-actions').style.display = 'flex';
-
-            updateHeaderStatus();
-            renderMessages();
-            markMessagesAsRead(entity);
-            onChatActivated(entity);
-
-            // Mobile view toggle
-            if (window.innerWidth <= 768) {
-                appContainer.classList.add('show-chat');
-            }
         });
         contactList.appendChild(item);
     });
@@ -2098,7 +2319,7 @@ function renderMessages() {
         if (activeChatUser.isGroup && !isMine) {
             const sender = allUsers.find(u => u.uid === msg.senderId);
             // V3 FIX: escape sender name before inserting into innerHTML
-            const safeName = escapeHtml(sender ? sender.name : 'Unknown');
+            const safeName = escapeHtml(sender ? getDisplayName(sender) : 'Usuario');
             senderName = `<div style="font-size: 10px; color: var(--primary); font-weight: bold; margin-bottom: 4px;">${safeName}</div>`;
         }
         
@@ -2239,6 +2460,10 @@ messageInput.addEventListener('input', () => {
 async function sendMessage(overrideText = null, type = 'text', audioOnly = false, extra = null) {
     const text = overrideText || messageInput.value.trim();
     if (!text || !activeChatUser || parentalLocked || isAccountBlocked) return;
+    if (!activeChatUser.isGroup && !isAcceptedContact(activeChatUser.uid)) {
+        showToast('No puedes enviar mensajes hasta que aceptéis la invitación.', 3500);
+        return;
+    }
 
     // Profanity Check (sólo para texto)
     if (type === 'text' && hasProfanity(text)) {
@@ -2465,11 +2690,18 @@ function renderMemberSelection(filter = '') {
 
     memberSelectionList.innerHTML = '';
 
-    // Filter users (excluding self)
-    const filteredUsers = allUsers.filter(user => {
+    // Solo contactos aceptados (nunca mostrar email ni desconocidos)
+    const acceptedUsers = getAcceptedUsers();
+    if (acceptedUsers.length === 0) {
+        memberSelectionList.innerHTML = '<div style="color: var(--text-secondary); padding: 12px; text-align: center;">Aún no tienes contactos aceptados. Invita primero a alguien por su email para poder crear un grupo.</div>';
+        return;
+    }
+
+    const filteredUsers = acceptedUsers.filter(user => {
         if (user.uid === auth.currentUser.uid) return false;
         if (!filter) return true;
-        return user.name.toLowerCase().includes(filter) || user.email.toLowerCase().includes(filter);
+        return getDisplayName(user).toLowerCase().includes(filter) ||
+               String(user.name || '').toLowerCase().includes(filter);
     });
 
     if (filteredUsers.length === 0) {
@@ -2481,9 +2713,10 @@ function renderMemberSelection(filter = '') {
         const item = document.createElement('div');
         item.className = 'member-item';
         const isChecked = checkedUids.includes(user.uid) ? 'checked' : '';
+        const safeName = escapeHtml(getDisplayName(user));
         item.innerHTML = `
             <input type="checkbox" id="check-${user.uid}" value="${user.uid}" ${isChecked}>
-            <label for="check-${user.uid}">${user.name} (${user.email})</label>
+            <label for="check-${user.uid}">${safeName}</label>
         `;
         memberSelectionList.appendChild(item);
     });
@@ -2559,20 +2792,14 @@ btnDialpadCall.addEventListener('click', async () => {
     }
 
     try {
-        const snapshot = await db.collection("users").where("phoneNumber", "==", currentDialedNumber).get();
-        if (snapshot.empty) {
-            dialpadError.textContent = "Usuario no encontrado";
-            return;
-        }
-
-        // We search in allUsers to ge the full entity object
-        const entity = allUsers.find(u => u.phoneNumber === currentDialedNumber);
+        // Solo permitir llamar a contactos aceptados
+        const entity = getAcceptedUsers().find(u => u.phoneNumber === currentDialedNumber);
 
         if (entity) {
             dialpadModal.classList.remove('active');
             startCall(false, false, entity); // Direct Call
         } else {
-            dialpadError.textContent = "Error al abrir el chat";
+            dialpadError.textContent = "Usuario no encontrado entre tus contactos";
         }
     } catch (e) {
         console.error("Dialpad search error:", e);
@@ -2581,6 +2808,11 @@ btnDialpadCall.addEventListener('click', async () => {
 });
 
 function openChatWith(entity) {
+    if (!entity) return;
+    if (!entity.isGroup && !isAcceptedContact(entity.uid)) {
+        showToast('Primero debéis aceptar la invitación para poder chatear.', 3500);
+        return;
+    }
     activeChatUser = entity;
     const items = document.querySelectorAll('.contact-item');
     items.forEach(el => el.classList.remove('active'));
@@ -2595,6 +2827,8 @@ function openChatWith(entity) {
     chatHeaderText.classList.add('active');
     welcomeMessage.style.display = 'none';
     chatInputArea.style.display = 'flex';
+    const headerActions = document.getElementById('chat-header-actions');
+    if (headerActions) headerActions.style.display = 'flex';
 
     updateHeaderStatus();
     updatePollButton();
@@ -2625,11 +2859,11 @@ directorySearchInput.addEventListener('input', () => {
 function renderDirectory(filter = "") {
     directoryList.innerHTML = "";
 
-    // V6 FIX: Directory now shows ONLY users registered in Firestore.
-    // No personal data is hardcoded in the source code.
-    const displayList = allUsers.map(u => ({
+    // Solo contactos aceptados (sin emails ni desconocidos)
+    const displayList = getAcceptedUsers().map(u => ({
         uid: u.uid,
         name: u.name,
+        alias: u.alias,
         phoneNumber: u.phoneNumber,
         photoURL: u.photoURL,
         isRegistered: true
@@ -2638,23 +2872,24 @@ function renderDirectory(filter = "") {
     // Filter and Sort
     const filtered = displayList.filter(u => {
         if (!filter) return true;
-        return u.name.toLowerCase().includes(filter) ||
+        return getDisplayName(u).toLowerCase().includes(filter) ||
+               String(u.name || '').toLowerCase().includes(filter) ||
                (u.phoneNumber && u.phoneNumber.includes(filter));
     });
 
     if (filtered.length === 0) {
-        directoryList.innerHTML = '<div style="text-align: center; color: var(--text-secondary); padding: 20px;">No se encontraron usuarios</div>';
+        directoryList.innerHTML = '<div style="text-align: center; color: var(--text-secondary); padding: 20px;">No se encontraron contactos</div>';
         return;
     }
 
-    // Sort by name
-    filtered.sort((a, b) => a.name.localeCompare(b.name));
+    // Sort by display name
+    filtered.sort((a, b) => getDisplayName(a).localeCompare(getDisplayName(b)));
 
     filtered.forEach(user => {
         const item = document.createElement('div');
         item.className = "directory-item";
         // V3 FIX: escape user data before inserting into innerHTML
-        const safeName = escapeHtml(user.name);
+        const safeName = escapeHtml(getDisplayName(user));
         const safePhone = escapeHtml(user.phoneNumber || '—');
         const avatar = getAvatarUrl(user, 'random', 100);
 
@@ -2678,26 +2913,19 @@ function renderDirectory(filter = "") {
 
         item.querySelector('[data-action="chat"]').addEventListener('click', () => {
             directoryModal.classList.remove('active');
-            openChatWith(user);
+            const fullUser = getAcceptedUsers().find(u => u.uid === user.uid) || user;
+            openChatWith(fullUser);
         });
 
         item.querySelector('[data-action="call"]').addEventListener('click', () => {
             directoryModal.classList.remove('active');
-            const fullUser = allUsers.find(u => u.uid === user.uid) || user;
+            const fullUser = getAcceptedUsers().find(u => u.uid === user.uid) || user;
             startCall(false, false, fullUser);
         });
 
         directoryList.appendChild(item);
     });
 }
-
-// Update openChatWith to show header actions
-const originalOpenChatWith = openChatWith;
-openChatWith = function (entity) {
-    originalOpenChatWith(entity);
-    const headerActions = document.getElementById('chat-header-actions');
-    if (headerActions) headerActions.style.display = 'flex';
-};
 
 
 // --- WhatsApp Features (v2.17) ---
@@ -2891,7 +3119,7 @@ function markDelivered() {
         m.type !== 'call' &&
         !deliveredPending.has(m.id) &&
         !(m.deliveredTo && m.deliveredTo.includes(uid)) &&
-        (m.receiverId === uid || (m.groupId && myGroupIds.has(m.groupId)))
+        ((!m.groupId && m.receiverId === uid && isAcceptedContact(m.senderId)) || (m.groupId && myGroupIds.has(m.groupId)))
     );
     if (toMark.length === 0) return;
 
@@ -3612,7 +3840,7 @@ function startReplyTo(msg) {
     let name = 'Tú';
     if (!isMine) {
         name = activeChatUser.isGroup
-            ? ((allUsers.find(u => u.uid === msg.senderId) || {}).name || 'Alguien')
+            ? (getDisplayName(allUsers.find(u => u.uid === msg.senderId)) || 'Alguien')
             : getDisplayName(activeChatUser);
     }
     prepareReply(msg.id, name, replyPreviewText(msg));
@@ -3672,7 +3900,7 @@ async function pinGroupMessage(msg) {
             pinnedMessage: {
                 id: msg.id,
                 text: String(msg.text || '').slice(0, 200),
-                senderName: sender ? sender.name : 'Alguien'
+                senderName: sender ? getDisplayName(sender) : 'Alguien'
             }
         });
     } catch (e) {
@@ -4803,8 +5031,8 @@ function renderForwardList(filter) {
     const list = document.getElementById('forward-list');
     list.innerHTML = '';
     const f = String(filter || '').toLowerCase();
-    const entities = allGroups.concat(allUsers.filter(u => u.disabled !== true));
-    entities.filter(e => !f || String(e.name).toLowerCase().includes(f)).forEach(e => {
+    const entities = allGroups.concat(getAcceptedUsers().filter(u => u.disabled !== true));
+    entities.filter(e => !f || String(e.isGroup ? e.name : getDisplayName(e)).toLowerCase().includes(f)).forEach(e => {
         const row = mkEl('div', 'forward-item');
         const img = document.createElement('img');
         img.alt = '';
@@ -5284,7 +5512,7 @@ function renderBirthdayBanner() {
     if (!box) { box = document.createElement('div'); box.id = 'birthday-banner'; list.parentNode.insertBefore(box, list); }
     box.innerHTML = '';
     if (!auth.currentUser || !currentUserData) { box.style.display = 'none'; return; }
-    const people = [currentUserData].concat(allUsers.filter(u => u.uid !== currentUserData.uid));
+    const people = [currentUserData].concat(getAcceptedUsers().filter(u => u.uid !== currentUserData.uid));
     const rows = [];
     people.forEach(u => {
         const d = daysUntilBirthday(u.birthday);
@@ -5311,7 +5539,7 @@ function renderBirthdayBanner() {
     });
 }
 function congratulate(uid) {
-    const u = allUsers.find(x => x.uid === uid);
+    const u = getAcceptedUsers().find(x => x.uid === uid);
     if (!u) return;
     openChatWith(u);
     if (!messageInput.value.trim()) {
@@ -5421,3 +5649,366 @@ function initSeason() {
     if (t) t.addEventListener('change', () => { setSnowEnabled(t.checked); renderSnow(); });
     initSeason();
 })();
+
+// ═══════════════════════════════════════════════════════════════════════════
+// v3.4.22: Sistema de invitaciones por email (sin exponer correos ni contactos)
+// ═══════════════════════════════════════════════════════════════════════════
+
+const inviteModal = document.getElementById('invite-modal');
+const btnAddContact = document.getElementById('btn-add-contact');
+const closeInviteModal = document.getElementById('close-invite-modal');
+const inviteForm = document.getElementById('invite-form');
+const inviteEmailInput = document.getElementById('invite-email-input');
+const inviteStatusEl = document.getElementById('invite-status');
+
+function setInviteStatus(text, type = 'info') {
+    if (!inviteStatusEl) return;
+    if (!text) {
+        inviteStatusEl.textContent = '';
+        inviteStatusEl.className = 'invite-status';
+        return;
+    }
+    inviteStatusEl.textContent = text;
+    inviteStatusEl.className = 'invite-status ' + type;
+}
+
+function openInviteModal() {
+    if (!inviteModal) return;
+    setInviteStatus('');
+    if (inviteEmailInput) inviteEmailInput.value = '';
+    renderInviteModalLists();
+    inviteModal.classList.add('active');
+    if (inviteEmailInput) setTimeout(() => inviteEmailInput.focus(), 100);
+}
+
+if (btnAddContact) btnAddContact.addEventListener('click', openInviteModal);
+if (closeInviteModal && inviteModal) closeInviteModal.addEventListener('click', () => inviteModal.classList.remove('active'));
+if (inviteModal) inviteModal.addEventListener('click', (e) => { if (e.target === inviteModal) inviteModal.classList.remove('active'); });
+
+async function findUserByEmailForInvite(rawEmail) {
+    const trimmed = String(rawEmail || '').trim();
+    const normalized = trimmed.toLowerCase();
+    const hash = await sha256Hex(normalized);
+    if (hash) {
+        const byHash = await db.collection('users').where('emailHash', '==', hash).limit(1).get();
+        if (!byHash.empty) {
+            const d = byHash.docs[0];
+            return sanitizeUserObject(d.id, d.data());
+        }
+    }
+    // Compatibilidad con usuarios antiguos que todavía no han iniciado sesión tras v3.4.22
+    const byLower = await db.collection('users').where('email', '==', normalized).limit(1).get();
+    if (!byLower.empty) {
+        const d = byLower.docs[0];
+        return sanitizeUserObject(d.id, d.data());
+    }
+    if (trimmed !== normalized) {
+        const byExact = await db.collection('users').where('email', '==', trimmed).limit(1).get();
+        if (!byExact.empty) {
+            const d = byExact.docs[0];
+            return sanitizeUserObject(d.id, d.data());
+        }
+    }
+    return null;
+}
+
+async function sendContactInvitation(rawEmail) {
+    if (!auth.currentUser || !currentUserData) return;
+    const trimmed = String(rawEmail || '').trim();
+    const cleanEmail = trimmed.toLowerCase();
+
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        setInviteStatus('Introduce un correo electrónico válido.', 'error');
+        return;
+    }
+
+    if (auth.currentUser.email && auth.currentUser.email.toLowerCase() === cleanEmail) {
+        setInviteStatus('No puedes enviarte una invitación a ti mismo.', 'error');
+        return;
+    }
+
+    const sendBtn = document.getElementById('btn-send-invite');
+    if (sendBtn) sendBtn.disabled = true;
+    setInviteStatus('Buscando usuario...', 'info');
+
+    try {
+        const targetUser = await findUserByEmailForInvite(trimmed);
+        if (!targetUser) {
+            setInviteStatus('No existe ningún usuario registrado con ese correo.', 'error');
+            return;
+        }
+        if (targetUser.uid === auth.currentUser.uid) {
+            setInviteStatus('No puedes enviarte una invitación a ti mismo.', 'error');
+            return;
+        }
+        if (targetUser.disabled === true) {
+            setInviteStatus('Este usuario no está disponible para recibir invitaciones en este momento.', 'error');
+            return;
+        }
+
+        const myUid = auth.currentUser.uid;
+        const targetName = getDisplayName(targetUser);
+        const myName = getDisplayName(currentUserData);
+        const docId = getContactPairDocId(myUid, targetUser.uid);
+
+        let existing = allInvitations.find(inv => inv.uid === docId);
+        if (!existing) {
+            // Consulta segura filtrando por members para evitar leer un documento inexistente
+            const freshSnap = await db.collection('groups').where('members', 'array-contains', myUid).get();
+            const foundDoc = freshSnap.docs.find(d => d.id === docId);
+            if (foundDoc) existing = { uid: foundDoc.id, ...foundDoc.data() };
+        }
+
+        if (existing) {
+            if (existing.inviteStatus === 'accepted') {
+                setInviteStatus(`${targetName} ya está en tu lista de contactos.`, 'info');
+                return;
+            }
+            if (existing.inviteStatus === 'pending') {
+                if (existing.fromUid === myUid) {
+                    setInviteStatus(`Ya enviaste una invitación a ${targetName}. Está pendiente de que la acepte.`, 'info');
+                    return;
+                }
+                // Si el otro usuario ya te había invitado, se acepta al instante
+                await db.collection('groups').doc(docId).update({
+                    inviteStatus: 'accepted',
+                    updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                });
+                if (inviteEmailInput) inviteEmailInput.value = '';
+                setInviteStatus(`🎉 ¡${targetName} ya te había invitado! Invitación aceptada: ya podéis chatear.`, 'success');
+                return;
+            }
+            // Estaba rechazada o cancelada: se vuelve a enviar
+            await db.collection('groups').doc(docId).update({
+                isContactInvite: true,
+                fromUid: myUid,
+                toUid: targetUser.uid,
+                fromName: myName,
+                toName: targetName,
+                inviteStatus: 'pending',
+                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+            });
+        } else {
+            await db.collection('groups').doc(docId).set({
+                isContactInvite: true,
+                name: 'Contacto',
+                members: [myUid, targetUser.uid],
+                fromUid: myUid,
+                toUid: targetUser.uid,
+                fromName: myName,
+                toName: targetName,
+                inviteStatus: 'pending',
+                createdBy: myUid,
+                createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+            });
+        }
+
+        if (inviteEmailInput) inviteEmailInput.value = '';
+        setInviteStatus(`✅ Invitación enviada a ${targetName}. Podréis chatear en cuanto la acepte.`, 'success');
+    } catch (e) {
+        console.error('Error enviando invitación:', e);
+        setInviteStatus('No se pudo enviar la invitación: ' + (e.code === 'permission-denied' ? 'sin permisos en Firestore.' : e.message), 'error');
+    } finally {
+        if (sendBtn) sendBtn.disabled = false;
+    }
+}
+
+if (inviteForm) {
+    inviteForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        await sendContactInvitation(inviteEmailInput ? inviteEmailInput.value : '');
+    });
+}
+
+async function respondToInvitation(invId, status) {
+    if (!auth.currentUser || !invId) return;
+    try {
+        await db.collection('groups').doc(invId).update({
+            inviteStatus: status,
+            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+        });
+        if (status === 'accepted') {
+            showToast('✅ Invitación aceptada. ¡Ya podéis chatear!', 3500);
+        } else {
+            showToast('Invitación rechazada', 2500);
+        }
+    } catch (e) {
+        console.error('Error al responder invitación:', e);
+        alert('No se pudo actualizar la invitación: ' + e.message);
+    }
+}
+
+async function removeAcceptedContact(invId, peerName) {
+    if (!auth.currentUser || !invId) return;
+    if (!confirm(`¿Seguro que quieres quitar a ${peerName} de tus contactos? Tendréis que volver a invitaros si queréis chatear más adelante.`)) return;
+    try {
+        await db.collection('groups').doc(invId).update({
+            inviteStatus: 'rejected',
+            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+        });
+        showToast(`${peerName} quitado de tus contactos`, 3000);
+    } catch (e) {
+        console.error('Error quitando contacto:', e);
+        alert('No se pudo quitar el contacto: ' + e.message);
+    }
+}
+
+function renderInvitationsBanner() {
+    const banner = document.getElementById('invitations-banner');
+    const badge = document.getElementById('invite-badge');
+    const myUid = auth.currentUser ? auth.currentUser.uid : '';
+    const incoming = auth.currentUser
+        ? allInvitations.filter(inv => inv.inviteStatus === 'pending' && inv.toUid === myUid)
+        : [];
+
+    if (badge) {
+        if (incoming.length > 0) {
+            badge.textContent = String(incoming.length);
+            badge.style.display = 'inline-flex';
+        } else {
+            badge.style.display = 'none';
+        }
+    }
+
+    if (!banner) return;
+    banner.innerHTML = '';
+    if (!auth.currentUser || incoming.length === 0) {
+        banner.style.display = 'none';
+        return;
+    }
+
+    banner.style.display = 'flex';
+    incoming.forEach(inv => {
+        const senderUid = inv.fromUid || getInviteOtherUid(inv);
+        const senderUser = allUsers.find(u => u.uid === senderUid) || { uid: senderUid, name: inv.fromName || 'Alguien' };
+        const senderName = getDisplayName(senderUser);
+
+        const card = mkEl('div', 'invite-banner-card');
+        const top = mkEl('div', 'invite-banner-top');
+        const img = document.createElement('img');
+        img.alt = '';
+        img.src = getAvatarUrl(senderUser, 'random', 64);
+        top.appendChild(img);
+
+        const txt = mkEl('div', 'invite-banner-text');
+        const strong = mkEl('strong', '', senderName);
+        txt.appendChild(strong);
+        txt.appendChild(document.createTextNode(' quiere chatear contigo'));
+        top.appendChild(txt);
+        card.appendChild(top);
+
+        const actions = mkEl('div', 'invite-banner-actions');
+        const acceptBtn = mkEl('button', 'invite-btn-accept', '✓ Aceptar');
+        acceptBtn.type = 'button';
+        const rejectBtn = mkEl('button', 'invite-btn-reject', '✕ Rechazar');
+        rejectBtn.type = 'button';
+
+        acceptBtn.addEventListener('click', async () => {
+            acceptBtn.disabled = true;
+            rejectBtn.disabled = true;
+            await respondToInvitation(inv.uid, 'accepted');
+        });
+        rejectBtn.addEventListener('click', async () => {
+            acceptBtn.disabled = true;
+            rejectBtn.disabled = true;
+            await respondToInvitation(inv.uid, 'rejected');
+        });
+
+        actions.appendChild(acceptBtn);
+        actions.appendChild(rejectBtn);
+        card.appendChild(actions);
+        banner.appendChild(card);
+    });
+}
+
+function renderInviteModalLists() {
+    if (!inviteModal || !auth.currentUser) return;
+    const myUid = auth.currentUser.uid;
+
+    const incomingSec = document.getElementById('invite-incoming-section');
+    const incomingList = document.getElementById('invite-incoming-list');
+    const outgoingSec = document.getElementById('invite-outgoing-section');
+    const outgoingList = document.getElementById('invite-outgoing-list');
+    const contactsSec = document.getElementById('invite-contacts-section');
+    const contactsListEl = document.getElementById('invite-contacts-list');
+
+    if (!incomingList || !outgoingList || !contactsListEl) return;
+    incomingList.innerHTML = '';
+    outgoingList.innerHTML = '';
+    contactsListEl.innerHTML = '';
+
+    const incoming = allInvitations.filter(inv => inv.inviteStatus === 'pending' && inv.toUid === myUid);
+    const outgoing = allInvitations.filter(inv => inv.inviteStatus === 'pending' && inv.fromUid === myUid);
+    const accepted = allInvitations.filter(inv => inv.inviteStatus === 'accepted');
+
+    if (incomingSec) incomingSec.style.display = incoming.length ? '' : 'none';
+    incoming.forEach(inv => {
+        const peerUid = inv.fromUid || getInviteOtherUid(inv);
+        const peer = allUsers.find(u => u.uid === peerUid) || { uid: peerUid, name: inv.fromName || 'Usuario' };
+        const peerName = getDisplayName(peer);
+        const row = buildInviteRow(peer, peerName, 'Quiere conectar contigo', [
+            { label: 'Aceptar', cls: 'invite-btn-accept', fn: () => respondToInvitation(inv.uid, 'accepted') },
+            { label: 'Rechazar', cls: 'invite-btn-reject', fn: () => respondToInvitation(inv.uid, 'rejected') }
+        ]);
+        incomingList.appendChild(row);
+    });
+
+    if (outgoingSec) outgoingSec.style.display = outgoing.length ? '' : 'none';
+    outgoing.forEach(inv => {
+        const peerUid = inv.toUid || getInviteOtherUid(inv);
+        const peer = allUsers.find(u => u.uid === peerUid) || { uid: peerUid, name: inv.toName || 'Usuario' };
+        const peerName = getDisplayName(peer);
+        const row = buildInviteRow(peer, peerName, 'Pendiente de respuesta', [
+            { label: 'Cancelar', cls: 'invite-btn-cancel', fn: () => respondToInvitation(inv.uid, 'rejected') }
+        ]);
+        outgoingList.appendChild(row);
+    });
+
+    if (contactsSec) contactsSec.style.display = accepted.length ? '' : 'none';
+    accepted.forEach(inv => {
+        const peerUid = getInviteOtherUid(inv);
+        const peer = allUsers.find(u => u.uid === peerUid);
+        if (!peer) return;
+        const peerName = getDisplayName(peer);
+        const row = buildInviteRow(peer, peerName, 'Contacto aceptado', [
+            {
+                label: 'Chatear',
+                cls: 'invite-btn-accept',
+                fn: () => {
+                    inviteModal.classList.remove('active');
+                    openChatWith(peer);
+                }
+            },
+            {
+                label: 'Quitar',
+                cls: 'invite-btn-reject',
+                fn: () => removeAcceptedContact(inv.uid, peerName)
+            }
+        ]);
+        contactsListEl.appendChild(row);
+    });
+}
+
+function buildInviteRow(peerUser, peerName, subtitle, buttons) {
+    const row = mkEl('div', 'invite-row');
+    const img = document.createElement('img');
+    img.alt = '';
+    img.src = getAvatarUrl(peerUser, 'random', 64);
+    row.appendChild(img);
+
+    const info = mkEl('div', 'invite-row-info');
+    info.appendChild(mkEl('div', 'invite-row-name', peerName));
+    info.appendChild(mkEl('div', 'invite-row-sub', subtitle));
+    row.appendChild(info);
+
+    const actions = mkEl('div', 'invite-row-actions');
+    buttons.forEach(b => {
+        const btn = mkEl('button', b.cls, b.label);
+        btn.type = 'button';
+        btn.addEventListener('click', b.fn);
+        actions.appendChild(btn);
+    });
+    row.appendChild(actions);
+    return row;
+}
