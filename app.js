@@ -1,3208 +1,4834 @@
-:root {
-    --bg-color: #f5faff;
-    --bg-panel: #ffffff;
-    --bg-hover: #e3f2fd;
-    --primary: #42A5F5;
-    --primary-dark: #1E88E5;
-    --text-primary: #1a2a3a;
-    --text-secondary: #5a7a9a;
-    --border-color: #b3d9ff;
-    --msg-in: #ffffff;
-    --msg-out: #42A5F5;
-    --msg-text: #ffffff;
-    --input-bg: #eaf4ff;
-    --error: #f43f5e;
-    --app-bg: #ddeeff;
+// Firebase configuration
+const firebaseConfig = {
+    apiKey: "AIzaSyChRpWOi8UON6LvU3ERmSNQ04IwtRUoZDc",
+    authDomain: "chatprivado-33d21.firebaseapp.com",
+    projectId: "chatprivado-33d21",
+    storageBucket: "chatprivado-33d21.firebasestorage.app",
+    messagingSenderId: "823294283727",
+    appId: "1:823294283727:web:f3df8f62461ed1d0004cba"
+};
+
+// Initialize Firebase using compat SDK
+const app = firebase.initializeApp(firebaseConfig);
+
+// App Check con reCAPTCHA v3 — REQUERIDO porque Firebase Console lo tiene activado
+// tanto para Auth como para Firestore. Sin esto, el login y el envío de mensajes fallan.
+try {
+    if (typeof firebase !== 'undefined' && typeof firebase.appCheck === 'function') {
+        const appCheck = firebase.appCheck();
+        appCheck.activate(
+            new firebase.appCheck.ReCaptchaV3Provider('6LdyqYMsAAAAAPjGQD-PSjuIjarpCBXO-E-sw9sW'),
+            true
+        );
+        console.log("ChatSEK v3.4.20 - App Check activado.");
+    }
+} catch (e) {
+    console.error("App Check error:", e.message);
 }
 
-* {
-    margin: 0;
-    padding: 0;
-    box-sizing: border-box;
-    font-family: 'Inter', sans-serif;
+const db = firebase.firestore();
+const auth = firebase.auth();
+// Storage ya no se usa (el plan gratuito Spark no lo permite): audios y fotos van en Firestore.
+const storage = (typeof firebase.storage === 'function') ? firebase.storage() : null;
+
+// ─── Security Helper: XSS Prevention ───────────────────────────────────────
+// Escapes HTML special characters before inserting user content into the DOM.
+function escapeHtml(str) {
+    if (!str) return '';
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#x27;');
 }
 
-body {
-    background-color: var(--app-bg);
-    color: var(--text-primary);
-    height: 100vh;
-    height: 100dvh;
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    overflow: hidden;
-    overscroll-behavior: none;
-    /* Prevent iOS bounce scroll that can reveal screens behind the active one */
-    -webkit-overflow-scrolling: auto;
-    position: fixed;
-    width: 100%;
-    top: 0;
-    left: 0;
+// State
+let currentUserData = null;
+let activeChatUser = null;
+let allMessages = [];
+let allUsers = [];
+let allGroups = [];
+let myStream = null;
+let currentCallId = null;
+let isAudioOnlyCall = false;
+let isCaller = false;
+let webrtcInitTimeout = null;
+let audioContext = null;
+
+// New message mechanics
+let editingMessageId = null;
+let replyingToMessage = null;
+let isUserBanned = false; // New global ban state
+let unsubscribeMessages = null;
+let unsubscribeUsers = null;
+let unsubscribeGroups = null;
+let editingUserId = null;
+let jitsiApi = null;
+let processedCallIds = new Set(); // To avoid duplicate alerts
+let readMessageIds = new Set();   // IDs de mensajes ya leídos localmente
+let listenerStartTime = Date.now(); // Used to filter out old messages upon login
+
+// v3.4.9 - estado de las nuevas funciones
+let typingSeenAt = {};              // uid -> momento local en que vimos actividad de escritura
+let groupsListenerActive = false;   // evita re-suscribir grupos en cada cambio de presencia
+let lastRenderedChatUid = null;     // para no mover el scroll si lees mensajes antiguos
+
+// Voice Recording State (Removed duplicate variables)
+
+// Inactivity Settings
+let idleTimeout;
+let logoutTimeout;
+const IDLE_TIME_LIMIT = 5 * 60 * 1000; // 5 minutes
+const LOGOUT_TIME_LIMIT = 2 * 60 * 1000; // 2 minutes
+
+// DOM Elements
+const loginScreen = document.getElementById('login-screen');
+const chatScreen = document.getElementById('chat-screen');
+const loginForm = document.getElementById('login-form');
+const emailInput = document.getElementById('email');
+const passwordInput = document.getElementById('password');
+const errorMessage = document.getElementById('error-message');
+const forgotPasswordBtn = document.getElementById('forgot-password');
+
+const myProfileImg = document.getElementById('my-profile-img');
+const currentUserName = document.getElementById('current-user-name');
+const btnLogout = document.getElementById('btn-logout');
+const btnAdminPanel = document.getElementById('btn-admin-panel');
+
+const contactList = document.getElementById('contact-list');
+const activeContactName = document.getElementById('active-contact-name');
+const activeContactImg = document.getElementById('active-contact-img');
+const chatHeaderInfo = document.querySelector('.chat-header-info');
+const chatHeaderText = document.querySelector('.chat-header-text');
+const chatStatus = document.querySelector('.status');
+const chatMessages = document.getElementById('chat-messages');
+const welcomeMessage = document.getElementById('welcome-message');
+const chatInputArea = document.getElementById('chat-input-area');
+const messageInput = document.getElementById('message-input');
+const sendBtn = document.getElementById('send-btn');
+const voiceBtn = document.getElementById('voice-btn');
+
+// --- Audio Recording Logic ---
+let mediaRecorder = null;
+let audioChunks = [];
+let recordingTimerInterval = null;
+let recordingSeconds = 0;
+let recordingCancelled = false;
+
+const recordingBar = document.getElementById('recording-bar');
+const recordingTimerEl = document.getElementById('recording-timer');
+// cancelRecording y send-recording se obtienen lazy porque pueden ser null al cargar
+
+function startRecording() {
+    if (!activeChatUser) return;
+    recordingCancelled = false;
+    audioChunks = [];
+    recordingSeconds = 0;
+
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(stream => {
+
+        // Elegir el mejor formato disponible
+        const mimeType = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/ogg']
+            .find(t => MediaRecorder.isTypeSupported(t)) || '';
+
+        try {
+            mediaRecorder = new MediaRecorder(stream, mimeType ? { mimeType, audioBitsPerSecond: 32000 } : { audioBitsPerSecond: 32000 });
+        } catch (e) {
+            mediaRecorder = new MediaRecorder(stream);
+        }
+
+        // Recoger chunks continuamente
+        mediaRecorder.ondataavailable = (e) => {
+            if (e.data && e.data.size > 0) {
+                audioChunks.push(e.data);
+            }
+        };
+
+        mediaRecorder.onstop = () => {
+            stream.getTracks().forEach(t => t.stop());
+            stopRecordingUI();
+
+            if (recordingCancelled) return;
+            if (audioChunks.length === 0) {
+                alert("No se grabó nada. Inténtalo de nuevo.");
+                return;
+            }
+
+            const mimeUsed = mediaRecorder.mimeType || mimeType || 'audio/webm';
+            const blob = new Blob(audioChunks, { type: mimeUsed });
+
+            if (blob.size > 500 * 1024) {
+                alert("⚠️ Audio demasiado largo. Máximo 30 segundos.");
+                return;
+            }
+
+            // Se guarda en Firestore (colección "audios") y el mensaje solo lleva su id
+            sendAudioNote(blob);
+        };
+
+        mediaRecorder.start(250); // chunk cada 250ms — más fiable
+        startRecordingUI();
+
+    }).catch((err) => {
+        console.error("Micrófono error:", err);
+        alert("No se pudo acceder al micrófono. Comprueba los permisos.");
+    });
 }
 
-/* Screens */
-.screen {
-    display: none;
-    visibility: hidden;
-    width: 100%;
-    height: 100%;
-    animation: fadeIn 0.4s ease;
-    position: absolute;
-    top: 0;
-    left: 0;
+function stopRecording(cancel = false) {
+    if (!mediaRecorder) return;
+    if (mediaRecorder.state === 'inactive') return;
+    recordingCancelled = cancel;
+    mediaRecorder.stop(); // onstop se dispara cuando termina — no tocar nada más
 }
 
-.screen.active {
-    display: flex;
-    visibility: visible;
-    justify-content: center;
-    align-items: center;
-    position: relative;
+function startRecordingUI() {
+    recordingBar.style.display = 'flex';
+    chatInputArea.style.display = 'none';
+    voiceBtn.classList.add('recording');
+    recordingSeconds = 0;
+    recordingTimerEl.textContent = '0:00';
+    recordingTimerInterval = setInterval(() => {
+        recordingSeconds++;
+        const m = Math.floor(recordingSeconds / 60);
+        const s = recordingSeconds % 60;
+        recordingTimerEl.textContent = `${m}:${s.toString().padStart(2, '0')}`;
+        // Límite de 30 segundos
+        if (recordingSeconds >= 30) stopRecording(false);
+    }, 1000);
 }
 
-/* Animations */
-@keyframes fadeIn {
-    from {
-        opacity: 0;
-        transform: scale(0.98);
+// Declared before stopRecordingUI to avoid temporal dead zone with let
+let isRecording = false;
+
+function stopRecordingUI() {
+    clearInterval(recordingTimerInterval);
+    recordingBar.style.display = 'none';
+    chatInputArea.style.display = 'flex';
+    voiceBtn.classList.remove('recording');
+    isRecording = false;
+}
+
+// Clic en micro: empezar o parar grabación (sin enviar)
+voiceBtn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!isRecording) {
+        isRecording = true;
+        startRecording();
+    } else {
+        isRecording = false;
+        stopRecording(true); // parar SIN enviar — el botón enviar es el que envía
+    }
+});
+
+// Botones de grabación — usar listeners permanentes montados sobre el document si no coge bien a la primera
+document.addEventListener('click', (e) => {
+    const btnSend = e.target.closest('#send-recording');
+    const btnCancel = e.target.closest('#cancel-recording');
+    
+    if (btnSend) {
+        e.preventDefault();
+        e.stopPropagation();
+        isRecording = false;
+        stopRecording(false);
+    }
+    
+    if (btnCancel) {
+        e.preventDefault();
+        e.stopPropagation();
+        isRecording = false;
+        stopRecording(true);
+    }
+});
+
+
+// Admin Modal Elements
+const adminModal = document.getElementById('admin-modal');
+const closeAdminModal = document.getElementById('close-admin-modal');
+const adminUserList = document.getElementById('admin-user-list');
+const adminCreateForm = document.getElementById('admin-create-user-form');
+const adminFormTitle = document.getElementById('admin-form-title');
+const adminFormSubmit = document.getElementById('admin-form-submit');
+const adminFormCancel = document.getElementById('admin-form-cancel');
+const optRoleAdmin = document.getElementById('opt-role-admin');
+const optRoleSuperAdmin = document.getElementById('opt-role-superadmin');
+const passwordContainer = document.getElementById('password-container');
+const newUserPassword = document.getElementById('new-user-password');
+
+// Call Modal Elements
+const callModal = document.getElementById('call-modal');
+const btnVideoCall = document.getElementById('btn-video-call');
+const btnVoiceCall = document.getElementById('btn-voice-call');
+const btnEndCall = document.getElementById('btn-end-call');
+const jitsiContainer = document.getElementById('jitsi-container');
+
+// Incoming Call Elements
+const incomingCallOverlay = document.getElementById('incoming-call-overlay');
+const callerAvatar = document.getElementById('caller-avatar');
+const callerName = document.getElementById('caller-name');
+const callTypeText = document.getElementById('call-type-text');
+const btnAcceptCall = document.getElementById('btn-accept-call');
+const btnDeclineCall = document.getElementById('btn-decline-call');
+
+const idleModal = document.getElementById('idle-modal');
+const btnIdleConfirm = document.getElementById('btn-idle-confirm');
+const idleTimerDisplay = document.getElementById('idle-timer-display');
+
+// Group Modal Elements
+const btnNewGroup = document.getElementById('btn-new-group');
+const groupModal = document.getElementById('group-modal');
+const closeGroupModal = document.getElementById('close-group-modal');
+const memberSelectionList = document.getElementById('member-selection-list');
+const btnCreateGroupSubmit = document.getElementById('btn-create-group-submit');
+
+// Dial Pad Elements
+const dialpadModal = document.getElementById('dialpad-modal');
+const btnOpenDialpad = document.getElementById('btn-dialpad');
+const closeDialpadModal = document.getElementById('close-dialpad-modal');
+const dialpadNumberDisplay = document.getElementById('dialpad-number');
+const btnDialpadDelete = document.getElementById('btn-dialpad-delete');
+const btnDialpadCall = document.getElementById('btn-dialpad-call');
+const dialpadError = document.getElementById('dialpad-error');
+const dialBtns = document.querySelectorAll('.dial-btn');
+let currentDialedNumber = "";
+
+// Directory Elements
+const directoryModal = document.getElementById('directory-modal');
+const btnOpenDirectory = document.getElementById('btn-directory');
+const closeDirectoryModal = document.getElementById('close-directory-modal');
+const directorySearchInput = document.getElementById('directory-search');
+const directoryList = document.getElementById('directory-list');
+
+const groupNameInput = document.getElementById('group-name');
+var memberSearchInput = document.getElementById('member-search');
+const btnBackSidebar = document.getElementById('btn-back-sidebar');
+const appContainer = document.querySelector('.app-container');
+
+(function checkRequiredElements() {
+    const required = {
+        loginScreen: document.getElementById('login-screen'),
+        chatScreen: document.getElementById('chat-screen'),
+        loginForm: document.getElementById('login-form'),
+        contactList: document.getElementById('contact-list'),
+        directoryModal: document.getElementById('directory-modal'),
+        groupNameInput: document.getElementById('group-name'),
+        memberSearchInput: document.getElementById('member-search'),
+        appContainer: document.querySelector('.app-container')
+    };
+    const missing = Object.entries(required).filter(([k, v]) => !v).map(([k]) => k);
+    if (missing.length > 0) {
+        console.error(
+            '⚠️ ChatSEK: faltan elementos del DOM esperados por app.js: ' + missing.join(', ') +
+            '. Verifica que index.html y app.js se hayan subido juntos a GitHub.'
+        );
+    }
+})();
+
+// --- Profanity & Strike System ---
+const PROFANITY_LIST = ["mierda", "puta", "puto", "gilipollas", "cabron", "cabrón", "follar", "hijo de puta", "joder", "coño", "maricon", "maricón", "zorra", "bollera", "pendejo", "idiota", "estupido", "estúpido"];
+
+const STRIKE_BANS = {
+    1: 1 * 60 * 60 * 1000,           // 1 hora
+    2: 5 * 60 * 60 * 1000,           // 5 horas
+    3: 24 * 60 * 60 * 1000,          // 1 día
+    4: 15 * 24 * 60 * 60 * 1000,     // 15 días
+    5: 30 * 24 * 60 * 60 * 1000,     // 1 mes
+    6: "permanent"                    // Permanente
+};
+
+function hasProfanity(text) {
+    const lowerText = text.toLowerCase();
+    return PROFANITY_LIST.some(word => lowerText.includes(word));
+}
+
+async function applyStrike() {
+    if (!auth.currentUser) return;
+
+    const userRef = db.collection("users").doc(auth.currentUser.uid);
+    const doc = await userRef.get();
+    const data = doc.data();
+
+    const currentStrikes = (data.strikes || 0) + 1;
+    let banDuration = STRIKE_BANS[currentStrikes] || STRIKE_BANS[5];
+    let banUntil = null;
+
+    if (banDuration === "permanent" || currentStrikes >= 6) {
+        banUntil = "permanent";
+    } else {
+        banUntil = firebase.firestore.Timestamp.fromMillis(Date.now() + banDuration);
     }
 
-    to {
-        opacity: 1;
-        transform: scale(1);
-    }
+    await userRef.update({
+        strikes: currentStrikes,
+        banUntil: banUntil,
+        status: "offline"
+    });
+
+    alert(`⚠️ SANCIÓN POR LENGUAJE INAPROPIADO\n\nHas acumulado ${currentStrikes} falta(s).\nTu cuenta ha sido suspendida temporalmente.`);
+    location.reload(); // Force check
 }
 
-@keyframes slideUp {
-    from {
-        opacity: 0;
-        transform: translateY(20px);
-    }
+function checkBanStatus(data) {
+    if (!data.banUntil) return false;
 
-    to {
-        opacity: 1;
-        transform: translateY(0);
-    }
-}
-
-/* --- Login Screen --- */
-#login-screen {
-    background: linear-gradient(135deg, #ddeeff 0%, #c5e8ff 100%);
-    position: relative;
-}
-
-#login-screen::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 300px;
-    background: linear-gradient(135deg, #42A5F5 0%, #1E88E5 100%);
-    z-index: 0;
-}
-
-.login-container {
-    background-color: var(--bg-panel);
-    width: 100%;
-    max-width: 400px;
-    padding: 40px;
-    border-radius: 12px;
-    box-shadow: 0 17px 50px 0 rgba(11, 20, 26, .19), 0 12px 15px 0 rgba(11, 20, 26, .24);
-    z-index: 1;
-    display: flex;
-    flex-direction: column;
-    gap: 30px;
-    animation: slideUp 0.5s ease 0.2s both;
-}
-
-.logo-container {
-    text-align: center;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 10px;
-}
-
-.logo-container i {
-    font-size: 60px;
-    color: var(--primary);
-    margin-bottom: 10px;
-}
-
-.logo-container h1 {
-    font-size: 24px;
-    font-weight: 500;
-}
-
-.logo-container p {
-    color: var(--text-secondary);
-    font-size: 14px;
-}
-
-#login-form {
-    display: flex;
-    flex-direction: column;
-    gap: 20px;
-}
-
-.input-group {
-    position: relative;
-    display: flex;
-    align-items: center;
-}
-
-.input-group i {
-    position: absolute;
-    left: 15px;
-    color: var(--text-secondary);
-    font-size: 16px;
-}
-
-.input-group input {
-    width: 100%;
-    padding: 15px 15px 15px 45px;
-    border-radius: 8px;
-    border: 1px solid var(--border-color);
-    background-color: var(--bg-color);
-    color: var(--text-primary);
-    font-size: 15px;
-    transition: all 0.3s ease;
-    outline: none;
-}
-
-.input-group input:focus {
-    border-color: var(--primary);
-    box-shadow: 0 0 0 2px rgba(0, 168, 132, 0.2);
-}
-
-.error-message {
-    color: var(--error);
-    font-size: 13px;
-    text-align: center;
-    display: none;
-}
-
-.error-message.show {
-    display: block;
-    animation: fadeIn 0.3s;
-}
-
-.auth-buttons {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-}
-
-.btn-secondary {
-    background-color: transparent;
-    color: var(--primary);
-    border: 1px solid var(--primary);
-    padding: 12px;
-    border-radius: 8px;
-    font-size: 14px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: all 0.3s;
-}
-
-.btn-secondary:hover {
-    background-color: rgba(0, 168, 132, 0.1);
-}
-
-.role-badge {
-    font-size: 10px;
-    padding: 2px 6px;
-    border-radius: 4px;
-    background-color: var(--bg-hover);
-    color: var(--text-secondary);
-    margin-left: 10px;
-    text-transform: uppercase;
-}
-
-/* --- Responsive Design --- */
-
-@media (max-width: 768px) {
-    .app-container {
-        width: 100%;
-        height: 100vh;
-        height: 100dvh;
-        border-radius: 0;
+    if (data.banUntil === "permanent") {
+        showBanScreen("Sanción Permanente", "Has sido expulsado definitivamente por acumular 6 faltas. Contacta con un SuperAdmin para solicitar el desbloqueo.");
+        return true;
     }
 
-    /* ── Fix: sidebar encuadre en iPhone (notch / Dynamic Island / home bar) ── */
-    .sidebar {
-        width: 100%;
-        max-width: 100%;
-        min-width: 100%;
-        height: 100vh;
-        height: 100dvh;
-        transition: transform 0.3s ease;
-        padding-top: env(safe-area-inset-top);
-        padding-bottom: env(safe-area-inset-bottom);
-        padding-left: env(safe-area-inset-left);
-        padding-right: env(safe-area-inset-right);
-        box-sizing: border-box;
-        overflow: hidden;
+    const now = Date.now();
+    const banDate = data.banUntil.toMillis();
+
+    if (now < banDate) {
+        const timeLeft = banDate - now;
+        const hours = Math.floor(timeLeft / (1000 * 60 * 60));
+        const minutes = Math.floor((timeLeft % (1000 * 60 * 60)) / (1000 * 60));
+        const days = Math.floor(hours / 24);
+
+        let msg = `Tu cuenta está suspendida. Quedan `;
+        if (days > 0) msg += `${days} días y ${hours % 24} horas.`;
+        else if (hours > 0) msg += `${hours} horas y ${minutes} minutos.`;
+        else msg += `${minutes} minutos.`;
+
+        showBanScreen("Cuenta Suspendida", msg);
+        return true;
+    }
+    return false;
+}
+
+function showBanScreen(title, message) {
+    isUserBanned = true;
+    document.body.innerHTML = `
+        <div style="background: #0f172a; height: 100vh; display: flex; align-items: center; justify-content: center; color: white; font-family: 'Inter', sans-serif; text-align: center; padding: 20px;">
+            <div style="max-width: 500px; background: #1e293b; padding: 40px; border-radius: 20px; border: 2px solid #f43f5e; box-shadow: 0 0 50px rgba(244, 63, 94, 0.2);">
+                <i class="fas fa-gavel" style="font-size: 60px; color: #f43f5e; margin-bottom: 20px;"></i>
+                <h1 style="font-size: 32px; margin-bottom: 20px;">${title}</h1>
+                <p style="color: #94a3b8; font-size: 18px; line-height: 1.6; margin-bottom: 30px;">${message}</p>
+                <button onclick="location.reload()" class="btn-login" style="width: 100%;">Reintentar conexión</button>
+            </div>
+        </div>
+    `;
+}
+
+// --- Auth States ---
+
+// v3.4.13: al crear un usuario desde el panel, Firebase abre una sesión momentánea con la cuenta nueva.
+// Eso NO es un inicio de sesión real: antes disparaba handleUserLogin() para la cuenta recién creada,
+// que la marcaba "en línea" y le reescribía el nombre/rol. Mientras dure la creación se ignoran esos eventos.
+let isCreatingUser = false;
+
+auth.onAuthStateChanged(async (user) => {
+    if (isCreatingUser) return;
+    if (user) {
+        await handleUserLogin(user);
+    } else {
+        showLoginScreen();
+    }
+});
+
+// V6 FIX: reservedNumbers removed — personal data must not be hardcoded in public source.
+// Phone numbers are now always generated randomly and stored in Firestore.
+async function generateUniquePhoneNumber() {
+    let exists = true;
+    let number = "";
+    while (exists) {
+        number = Math.floor(1000 + Math.random() * 9000).toString();
+        const snapshot = await db.collection("users").where("phoneNumber", "==", number).get();
+        if (snapshot.empty) exists = false;
+    }
+    return number;
+}
+
+async function handleUserLogin(user) {
+    // Si se vuelve a entrar (p. ej. tras crear un usuario) se cierran antes las suscripciones anteriores
+    if (unsubscribeMessages) unsubscribeMessages();
+    if (unsubscribeUsers) unsubscribeUsers();
+    if (unsubscribeGroups) unsubscribeGroups();
+    groupsListenerActive = false;
+
+    const userDocRef = db.collection("users").doc(user.uid);
+    const doc = await userDocRef.get();
+
+    if (!doc.exists) {
+        // v3.4.15: una cuenta borrada por el SuperAdmin NO debe recrearse sola al volver a entrar
+        try {
+            const gone = await db.collection("deletedUsers").doc(user.uid).get();
+            if (gone.exists) {
+                showBanScreen("Cuenta eliminada", "Esta cuenta ha sido eliminada por un administrador y ya no puede entrar.");
+                return;
+            }
+        } catch (eGone) { console.warn("No se pudo comprobar deletedUsers:", eGone.message); }
+        const name = user.email.split('@')[0];
+        currentUserData = {
+            uid: user.uid,
+            email: user.email,
+            name: name,
+            role: "usuario",
+            status: "online",
+            pinnedChats: [],
+            phoneNumber: await generateUniquePhoneNumber(),
+            lastSeen: firebase.firestore.FieldValue.serverTimestamp()
+        };
+        await userDocRef.set(currentUserData);
+    } else {
+        currentUserData = { uid: user.uid, ...doc.data() };
+
+        // Assign phone number if missing (migration)
+        if (!currentUserData.phoneNumber) {
+            currentUserData.phoneNumber = await generateUniquePhoneNumber();
+            await userDocRef.update({ phoneNumber: currentUserData.phoneNumber });
+        }
+
+        // Check Disabled Status
+        if (currentUserData.disabled === true) {
+            showBanScreen("Cuenta Desactivada", "Tu cuenta ha sido desactivada por un administrador. Contacta con un SuperAdmin para solicitar el acceso.");
+            return;
+        }
+
+        // Check Ban Status
+        if (checkBanStatus(currentUserData)) {
+            return;
+        }
+        await updateUserStatus("online");
     }
 
-    .sidebar-header {
-        flex-shrink: 0;
-    }
-
-    .contact-list {
-        flex: 1;
-        overflow-y: auto;
-        -webkit-overflow-scrolling: touch;
-    }
-
-    .sidebar-footer {
-        flex-shrink: 0;
-    }
-
-    .main-chat {
-        display: none;
-        /* Hidden by default on mobile */
-        width: 100%;
-    }
-
-    /* Logic to show chat and hide sidebar on mobile.
-       IMPORTANT: only ONE element (.main-chat) is position:fixed and full-screen.
-       Header and input are normal flex children inside it (flex-shrink:0) —
-       NOT independently fixed — to avoid stacked fixed layers that can leave
-       an invisible touch-blocking strip on some iPhone screen sizes (e.g. 17 Pro). */
-    .app-container.show-chat .main-chat {
-        display: flex;
-        flex-direction: column;
-        width: 100%;
-        height: 100vh;
-        height: 100dvh;
-        position: fixed;
-        top: 0;
-        left: 0;
-        right: 0;
-        bottom: 0;
-        z-index: 100;
-        overflow: hidden;
-        background-color: var(--bg-color);
-        padding-top: env(safe-area-inset-top);
-        padding-bottom: env(safe-area-inset-bottom);
-        padding-left: env(safe-area-inset-left);
-        padding-right: env(safe-area-inset-right);
-        box-sizing: border-box;
-    }
-
-    #btn-back-sidebar {
-        display: block !important;
-    }
-
-    /* Header: normal flex child, stays at top because the messages list (not the
-       header) is the scrollable element. No position:fixed needed here. */
-    .chat-header {
-        padding: 10px;
-        flex-shrink: 0;
-        position: relative;
-        z-index: 2;
-        height: auto;
-        min-height: 60px;
-        background-color: var(--bg-panel);
-    }
-
-    .chat-header-info img {
-        width: 35px;
-        height: 35px;
-    }
-
-    .chat-header-text h2 {
-        font-size: 16px;
-    }
-
-    /* Only the messages list scrolls — header (top) and input (bottom) are
-       regular flex items above/below it, so they never move. */
-    .chat-messages {
-        flex: 1 1 auto;
-        min-height: 0;
-        overflow-y: auto;
-        -webkit-overflow-scrolling: touch;
-    }
-
-    .message {
-        max-width: 85%;
-    }
-
-    /* Modal Adjustments */
-    .modal-content {
-        width: 90%;
-        padding: 20px;
-    }
-
-    #idle-modal .modal-content {
-        padding: 20px;
-    }
-
-    /* Input bar: normal flex child at the bottom of .main-chat — not fixed,
-       so it can't create a phantom overlay above the keyboard area. */
-    .chat-input-area {
-        flex-shrink: 0;
-        width: 100%;
-        padding: 10px 16px;
-        padding-bottom: calc(10px + env(safe-area-inset-bottom));
-        background-color: var(--bg-panel);
-        position: relative;
-        z-index: 2;
-        box-shadow: 0 -2px 10px rgba(0, 0, 0, 0.3);
-        box-sizing: border-box;
-    }
+    setupUsersListener();
+    setupMessagesListener();
+    showChatScreen();
+    startIdleMonitoring();
+    requestNotificationPermission();
+    presenceHeartbeat(); // el latido periódico (más abajo) mantiene el "en línea" mientras se ve el chat
+    startParentalWatch(); // v3.4.16: control parental (tiempo y horario) si el SuperAdmin lo ha activado
+    startTimeRequestsWatch(); // v3.4.18: el SuperAdmin ve aquí las solicitudes de más tiempo
+    checkMyBirthday(); // v3.4.20: sorpresa si hoy es tu cumpleaños
 }
 
-.role-super-admin {
-    background-color: #ff5252;
-    color: white;
+// --- Inactivity Logic ---
+
+function startIdleMonitoring() {
+    stopIdleMonitoring(); // Reset if already running
+    resetIdleTimer();
+
+    const events = ['mousemove', 'keydown', 'click', 'scroll', 'touchstart'];
+    events.forEach(evt => {
+        window.addEventListener(evt, resetIdleTimer);
+    });
 }
 
-.role-admin {
-    background-color: #ffab40;
-    color: black;
+function stopIdleMonitoring() {
+    clearTimeout(idleTimeout);
+    clearTimeout(logoutTimeout);
+    const events = ['mousemove', 'keydown', 'click', 'scroll', 'touchstart'];
+    events.forEach(evt => {
+        window.removeEventListener(evt, resetIdleTimer);
+    });
 }
 
-.role-usuario {
-    background-color: var(--primary);
-    color: white;
+function resetIdleTimer() {
+    if (idleModal.classList.contains('active')) return; // Don't reset if modal is showing
+
+    clearTimeout(idleTimeout);
+    idleTimeout = setTimeout(showIdleModal, IDLE_TIME_LIMIT);
 }
 
-.btn-login {
-    background-color: var(--primary);
-    color: #fff;
-    border: none;
-    padding: 15px;
-    border-radius: 8px;
-    font-size: 16px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: background-color 0.3s, transform 0.1s;
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    gap: 10px;
+function showIdleModal() {
+    idleModal.classList.add('active');
+    updateUserStatus("offline"); // Mark as away/offline in background
+
+    let secondsLeft = 120;
+    idleTimerDisplay.textContent = `2:00`;
+
+    clearInterval(window.logoutCountdown);
+    window.logoutCountdown = setInterval(() => {
+        secondsLeft--;
+        const mins = Math.floor(secondsLeft / 60);
+        const secs = secondsLeft % 60;
+        idleTimerDisplay.textContent = `${mins}:${secs.toString().padStart(2, '0')}`;
+
+        if (secondsLeft <= 0) {
+            clearInterval(window.logoutCountdown);
+            handleAutoLogout();
+        }
+    }, 1000);
 }
 
-.btn-login:hover {
-    background-color: var(--primary-dark);
+async function handleAutoLogout() {
+    idleModal.classList.remove('active');
+    await updateUserStatus("offline");
+    auth.signOut();
+    alert("Sesión cerrada por inactividad.");
 }
 
-.btn-login:active {
-    transform: scale(0.98);
+btnIdleConfirm.addEventListener('click', () => {
+    idleModal.classList.remove('active');
+    clearInterval(window.logoutCountdown);
+    updateUserStatus("online");
+    resetIdleTimer();
+});
+
+// --- Presence System ---
+// v3.4.13: "en línea" = tiene el chat abierto y a la vista AHORA. Quien cierra la pestaña o el navegador
+// no siempre llega a avisar, así que además de status === 'online' se exige un "latido" reciente.
+const PRESENCE_HEARTBEAT_MS = 60 * 1000;   // cada minuto mientras se ve el chat
+const ONLINE_STALE_MS = 3 * 60 * 1000;     // sin latido en 3 min => se considera desconectado
+
+function isUserOnline(u) {
+    if (!u || u.status !== 'online' || !u.lastSeen) return false;
+    const ms = typeof u.lastSeen.toMillis === 'function' ? u.lastSeen.toMillis()
+        : (typeof u.lastSeen.toDate === 'function' ? u.lastSeen.toDate().getTime() : new Date(u.lastSeen).getTime());
+    if (!isFinite(ms)) return false;
+    return (Date.now() - ms) < ONLINE_STALE_MS;
 }
 
-/* --- Chat Screen --- */
-.app-container {
-    display: flex;
-    width: 95%;
-    max-width: 1700px;
-    height: 92vh;
-    background-color: var(--bg-panel);
-    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6);
-    border-radius: 16px;
-    overflow: hidden;
-    position: relative;
+function presenceHeartbeat() {
+    if (!auth.currentUser || isUserBanned) return;
+    if (!chatScreen.classList.contains('active')) return;          // en la pantalla de login no se está "en línea"
+    if (document.visibilityState !== 'visible') return;           // pestaña oculta
+    if (idleModal.classList.contains('active')) return;           // aviso de inactividad en pantalla
+    updateUserStatus("online");
+    trackUsage();                                                 // v3.4.16: suma el tiempo de uso del día
 }
+setInterval(presenceHeartbeat, PRESENCE_HEARTBEAT_MS);
 
-@media (max-width: 1400px) {
-    .app-container {
-        width: 98%;
-        height: 96vh;
-    }
-}
+// El "hace X" / "en línea" se recalcula solo, aunque nadie escriba nada
+setInterval(() => {
+    if (!auth.currentUser || !chatScreen.classList.contains('active')) return;
+    updateHeaderStatus();
+    const f = document.getElementById('contact-search-input');
+    renderContacts(f ? f.value.toLowerCase() : '');
+}, 30 * 1000);
 
-@media (max-width: 1024px) {
-    .app-container {
-        width: 100%;
-        height: 100vh;
-        max-width: 100%;
-        border-radius: 0;
-    }
-}
-
-/* Sidebar */
-.sidebar {
-    width: 30%;
-    min-width: 300px;
-    max-width: 450px;
-    border-right: 1px solid var(--border-color);
-    display: flex;
-    flex-direction: column;
-    background-color: var(--bg-color);
-}
-
-.sidebar-footer {
-    padding: 10px 15px;
-    border-top: 1px solid var(--border-color);
-    background: var(--bg-panel);
-}
-
-.app-version-top {
-    position: absolute;
-    top: 15px;
-    left: 15px;
-    font-size: 12px;
-    color: var(--primary);
-    font-weight: 600;
-    z-index: 10;
-}
-
-    font-size: 12px;
-    color: var(--primary);
-    opacity: 1;
-    font-weight: 600;
-}
-
-
-.sidebar-header {
-    height: 60px;
-    background-color: var(--bg-panel);
-    padding: 10px 16px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    border-bottom: 1px solid var(--border-color);
-}
-
-.user-profile {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 4px 8px;
-    border-radius: 8px;
-    transition: background 0.2s;
-}
-
-.user-profile:hover {
-    background: rgba(255,255,255,0.05);
-}
-
-.user-profile:hover .fa-pen {
-    opacity: 1 !important;
-}
-
-.fa-pen {
-    opacity: 0;
-    transition: opacity 0.2s;
-}
-
-.user-profile img {
-    width: 40px;
-    height: 40px;
-    border-radius: 50%;
-    object-fit: cover;
-    cursor: pointer;
-}
-
-.user-profile span {
-    font-weight: 500;
-    font-size: 15px;
-}
-
-.header-actions {
-    display: flex;
-    gap: 20px;
-    color: var(--text-secondary);
-}
-
-.header-actions i {
-    font-size: 20px;
-    cursor: pointer;
-    transition: color 0.3s;
-}
-
-.header-actions i:hover {
-    color: var(--text-primary);
-}
-
-.search-bar {
-    padding: 8px 12px;
-    background-color: var(--bg-color);
-    border-bottom: 1px solid var(--border-color);
-}
-
-.search-input {
-    background-color: var(--bg-panel);
-    border-radius: 8px;
-    display: flex;
-    align-items: center;
-    padding: 0 15px;
-    height: 35px;
-}
-
-.search-input i {
-    color: var(--text-secondary);
-    font-size: 14px;
-    margin-right: 15px;
-}
-
-.search-input input {
-    background: transparent;
-    border: none;
-    color: var(--text-primary);
-    width: 100%;
-    font-size: 14px;
-    outline: none;
-}
-
-.contact-list {
-    flex: 1;
-    overflow-y: auto;
-    background-color: var(--bg-color);
-}
-
-/* Scrollbar styling */
-::-webkit-scrollbar {
-    width: 6px;
-}
-
-::-webkit-scrollbar-track {
-    background: transparent;
-}
-
-::-webkit-scrollbar-thumb {
-    background: rgba(255, 255, 255, 0.16);
-    border-radius: 10px;
-}
-
-.contact-item {
-    position: relative;
-    display: flex;
-    align-items: center;
-    padding: 10px 15px;
-    cursor: pointer;
-    transition: background 0.2s, transform 0.2s;
-    border-bottom: 1px solid var(--border-color);
-    will-change: transform, background;
-}
-
-.contact-item:active {
-    transform: scale(0.98);
-}
-
-.online-indicator {
-    position: absolute;
-    bottom: 12px;
-    left: 45px;
-    width: 12px;
-    height: 12px;
-    background-color: #22c55e;
-    border: 2px solid var(--bg-panel);
-    border-radius: 50%;
-    z-index: 5;
-}
-
-.status-dot {
-    width: 8px;
-    height: 8px;
-    background-color: #22c55e;
-    border-radius: 50%;
-    display: inline-block;
-    margin-right: 5px;
-}
-
-.contact-item:hover {
-    background-color: var(--bg-panel);
-}
-
-.contact-item.active {
-    background-color: var(--bg-panel);
-}
-
-.contact-item img {
-    width: 49px;
-    height: 49px;
-    border-radius: 50%;
-    margin-right: 15px;
-}
-
-.contact-info {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-}
-
-.contact-name-time {
-    display: flex;
-    justify-content: space-between;
-    margin-bottom: 3px;
-}
-
-.contact-name {
-    font-size: 17px;
-    color: var(--text-primary);
-}
-
-.contact-time {
-    font-size: 12px;
-    color: var(--text-secondary);
-}
-
-.contact-message-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-}
-
-.contact-status-row { margin: 1px 0 2px 0; }
-.contact-status { font-size: 11px; display: block; }
-.contact-status.online-text { color: #22c55e; font-weight: 500; }
-.contact-status.offline-text { color: var(--text-secondary); }
-
-.contact-message {
-    font-size: 14px;
-    color: var(--text-secondary);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    flex: 1;
-    min-width: 0;
-}
-
-.unread-badge {
-    background-color: #25d366;
-    color: #fff;
-    font-size: 11px;
-    font-weight: 700;
-    min-width: 20px;
-    height: 20px;
-    border-radius: 10px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 0 5px;
-    flex-shrink: 0;
-    animation: badgePop 0.2s ease;
-}
-
-@keyframes badgePop {
-    from { transform: scale(0.5); opacity: 0; }
-    to   { transform: scale(1);   opacity: 1; }
-}
-
-/* Main Chat */
-.main-chat {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    background-color: #f5faff;
-    position: relative;
-}
-
-/* Chat background pattern */
-.main-chat::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 100%;
-    background-image: radial-gradient(#b3d9ff 0.5px, transparent 0.5px);
-    background-size: 20px 20px;
-    opacity: 0.3;
-    z-index: 0;
-}
-
-/* --- Admin Modal --- */
-.modal {
-    display: none;
-    position: fixed;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 100%;
-    background-color: rgba(0, 0, 0, 0.8);
-    z-index: 1000;
-    justify-content: center;
-    align-items: center;
-}
-
-.modal.active {
-    display: flex;
-}
-
-.modal-content {
-    background-color: var(--bg-panel);
-    width: 90%;
-    max-width: 1000px;
-    height: 80vh;
-    border-radius: 12px;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-}
-
-.modal-header {
-    padding: 20px;
-    background-color: var(--bg-color);
-    border-bottom: 1px solid var(--border-color);
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-}
-
-.modal-header i {
-    cursor: pointer;
-    font-size: 20px;
-}
-
-.modal-body {
-    flex: 1;
-    overflow-y: auto;
-    padding: 20px;
-}
-
-.admin-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 20px;
-}
-
-@media (max-width: 768px) {
-    .admin-grid {
-        grid-template-columns: 1fr;
+async function updateUserStatus(status) {
+    if (!auth.currentUser) return;
+    try {
+        const payload = {
+            status: status,
+            lastSeen: firebase.firestore.FieldValue.serverTimestamp()
+        };
+        if (status === 'offline') { payload.typingTo = null; payload.typingAt = null; }
+        await db.collection("users").doc(auth.currentUser.uid).update(payload);
+    } catch (e) {
+        console.error("Error updating status:", e);
     }
 }
 
-.admin-card {
-    background-color: var(--bg-color);
-    padding: 20px;
-    border-radius: 8px;
-    border: 1px solid var(--border-color);
-}
-
-.admin-card h3 {
-    margin-bottom: 20px;
-    font-size: 18px;
-    color: var(--primary);
-}
-
-#admin-create-user-form {
-    display: flex;
-    flex-direction: column;
-    gap: 15px;
-}
-
-#admin-create-user-form input,
-#admin-create-user-form select {
-    background-color: var(--bg-panel);
-    border: 1px solid var(--border-color);
-    color: var(--text-primary);
-    padding: 10px;
-    border-radius: 6px;
-    outline: none;
-}
-
-.admin-user-list {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-}
-
-.admin-user-item {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    background-color: var(--bg-panel);
-    padding: 10px 14px;
-    border-radius: 6px;
-    transition: opacity 0.3s;
-}
-
-.admin-user-item i {
-    cursor: pointer;
-    font-size: 16px;
-}
-
-.user-actions {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-}
-
-.chat-header {
-    height: 60px;
-    background-color: var(--bg-panel);
-    padding: 10px 16px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    z-index: 1;
-    border-bottom: 1px solid var(--border-color);
-}
-
-.chat-header-info {
-    display: flex;
-    align-items: center;
-    gap: 15px;
-}
-
-.chat-header-info img {
-    width: 40px;
-    height: 40px;
-    border-radius: 50%;
-    opacity: 0.5;
-    transition: opacity 0.3s;
-}
-
-.chat-header-info.active img {
-    opacity: 1;
-}
-
-.chat-header-text h2 {
-    font-size: 16px;
-    font-weight: 400;
-}
-
-.chat-header-text .status {
-    font-size: 13px;
-    color: var(--text-secondary);
-    display: flex;
-    align-items: center;
-    gap: 4px;
-}
-
-.status.online {
-    color: #22c55e;
-    font-weight: 500;
-}
-
-.chat-header-actions {
-    display: flex;
-    gap: 20px;
-    color: #aebac1;
-    font-size: 20px;
-}
-
-.chat-header-actions i {
-    cursor: pointer;
-}
-
-.chat-messages {
-    flex: 1;
-    padding: 20px;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    z-index: 1;
-}
-
-.welcome-message {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    height: 100%;
-    color: var(--text-secondary);
-    text-align: center;
-}
-
-.welcome-message i {
-    font-size: 100px;
-    color: #374248;
-    margin-bottom: 20px;
-}
-
-.welcome-message h2 {
-    font-size: 32px;
-    font-weight: 300;
-    color: var(--text-primary);
-    margin-bottom: 15px;
-}
-
-.welcome-message p {
-    font-size: 14px;
-    max-width: 400px;
-    line-height: 1.5;
-}
-
-.message {
-    max-width: 65%;
-    padding: 6px 7px 8px 9px;
-    border-radius: 7px;
-    font-size: 14.2px;
-    line-height: 19px;
-    color: var(--text-primary);
-    position: relative;
-    box-shadow: 0 1px 2px rgba(66, 165, 245, 0.15);
-    animation: slideUp 0.3s ease;
-}
-
-.message.sent { color: #ffffff; }
-.message.received { color: var(--text-primary); }
-
-.message .time {
-    font-size: 11px;
-    color: rgba(255, 255, 255, 0.7);
-    float: right;
-    margin-top: 10px;
-    margin-left: 10px;
-}
-
-.message.received .time {
-    color: var(--text-secondary);
-}
-
-.message.received {
-    align-self: flex-start;
-    background-color: var(--msg-in);
-    border-top-left-radius: 0;
-    border: 1px solid var(--border-color);
-}
-
-.message.received::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: -8px;
-    width: 0;
-    height: 0;
-    border-top: 8px solid var(--msg-in);
-    border-left: 8px solid transparent;
-}
-
-.message.sent {
-    align-self: flex-end;
-    background-color: var(--msg-out);
-    border-top-right-radius: 0;
-}
-
-.message.sent::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    right: -8px;
-    width: 0;
-    height: 0;
-    border-top: 8px solid var(--msg-out);
-    border-right: 8px solid transparent;
-}
-
-/* Opciones de mensaje y edición */
-.message-options-btn {
-    position: absolute;
-    top: 2px;
-    right: 5px;
-    color: rgba(255, 255, 255, 0.5);
-    font-size: 12px;
-    cursor: pointer;
-    opacity: 0;
-    transition: opacity 0.2s;
-    padding: 2px;
-}
-
-.message:hover .message-options-btn {
-    opacity: 1;
-}
-
-.options-menu {
-    position: absolute;
-    top: 20px;
-    right: 5px;
-    background-color: var(--bg-panel);
-    border: 1px solid var(--border-color);
-    border-radius: 6px;
-    box-shadow: 0 4px 12px rgba(66, 165, 245, 0.2);
-    display: none;
-    flex-direction: column;
-    z-index: 10;
-    min-width: 120px;
-    overflow: hidden;
-}
-
-.options-menu.active {
-    display: flex;
-}
-
-.options-menu-item {
-    padding: 8px 12px;
-    font-size: 13px;
-    color: var(--text-primary);
-    cursor: pointer;
-    transition: background 0.2s;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-}
-
-.options-menu-item:hover {
-    background-color: var(--bg-hover);
-}
-
-.options-menu-item.danger {
-    color: #f43f5e;
-}
-
-.edited-tag {
-    font-size: 10px;
-    color: rgba(255,255,255,0.5);
-    font-style: italic;
-    margin-left: 5px;
-}
-
-.deleted-msg {
-    font-style: italic;
-    color: rgba(255,255,255,0.6);
-    display: flex;
-    align-items: center;
-    gap: 5px;
-}
-
-.reply-preview {
-    background-color: rgba(30, 100, 180, 0.15);
-    border-left: 4px solid var(--primary);
-    padding: 6px 10px;
-    border-radius: 4px;
-    margin-bottom: 5px;
-    font-size: 13px;
-}
-
-.reply-preview .reply-sender {
-    color: var(--primary);
-    font-weight: 600;
-    margin-bottom: 2px;
-    display: block;
-}
-
-.reply-preview .reply-text {
-    color: var(--text-secondary);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-}
-
-.reply-box-input {
-    position: absolute;
-    bottom: 100%;
-    left: 0;
-    width: 100%;
-    background-color: var(--bg-panel);
-    padding: 10px 16px;
-    display: none;
-    align-items: center;
-    justify-content: space-between;
-    border-top: 1px solid var(--border-color);
-    z-index: 0;
-}
-
-.reply-box-input.active {
-    display: flex;
-}
-
-.reply-box-content {
-    background-color: var(--bg-color);
-    border-left: 4px solid var(--primary);
-    padding: 8px 12px;
-    border-radius: 4px;
-    flex: 1;
-    margin-right: 15px;
-}
-
-.close-reply {
-    color: var(--text-secondary);
-    cursor: pointer;
-    font-size: 18px;
-    padding: 5px;
-}
-
-.close-reply:hover {
-    color: var(--text-primary);
-}
-
-.chat-input-area {
-    min-height: 62px;
-    background-color: var(--bg-panel);
-    padding: 10px 16px;
-    display: flex;
-    align-items: center;
-    gap: 15px;
-    z-index: 1;
-}
-
-.chat-input-area i {
-    color: #aebac1;
-    font-size: 24px;
-    cursor: pointer;
-    transition: color 0.3s;
-}
-
-.chat-input-area i:hover {
-    color: var(--text-primary);
-}
-
-#send-btn {
-    color: var(--primary) !important;
-    font-size: 26px !important;
-    padding: 4px;
-    display: none; /* Controlled by JS */
-    align-items: center;
-    justify-content: center;
-}
-
-#send-btn:active {
-    transform: scale(0.9);
-}
-
-/* Botón de micrófono */
-.voice-btn {
-    width: 40px;
-    height: 40px;
-    border-radius: 50%;
-    background: transparent;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    transition: background 0.2s, transform 0.1s;
-    flex-shrink: 0;
-    user-select: none;
-    -webkit-user-select: none;
-}
-
-.voice-btn i {
-    color: #aebac1;
-    font-size: 22px;
-    pointer-events: none;
-}
-
-.voice-btn:hover {
-    background: rgba(255,255,255,0.08);
-}
-
-.voice-btn:hover i {
-    color: var(--text-primary);
-}
-
-.voice-btn.recording {
-    background: #f43f5e;
-    animation: pulse-red 1s infinite;
-}
-
-.voice-btn.recording i {
-    color: #fff;
-}
-
-@keyframes pulse-red {
-    0%, 100% { box-shadow: 0 0 0 0 rgba(244,63,94,0.5); }
-    50%       { box-shadow: 0 0 0 10px rgba(244,63,94,0); }
-}
-
-/* Barra de grabación */
-.recording-bar {
-    height: 62px;
-    background-color: var(--bg-panel);
-    padding: 0 16px;
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    border-top: 1px solid var(--border-color);
-}
-
-.recording-dot {
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    background: #f43f5e;
-    animation: blink 1s infinite;
-    flex-shrink: 0;
-}
-
-@keyframes blink {
-    0%, 100% { opacity: 1; }
-    50%       { opacity: 0.2; }
-}
-
-#recording-timer {
-    font-size: 15px;
-    font-weight: 600;
-    color: #f43f5e;
-    min-width: 36px;
-}
-
-.rec-btn {
-    border: none;
-    background: transparent;
-    cursor: pointer;
-    padding: 6px 8px;
-    border-radius: 50%;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    transition: background 0.2s;
-}
-
-.rec-btn-cancel { color: #aebac1; font-size: 18px; }
-.rec-btn-cancel:hover { background: rgba(244,63,94,0.15); color: #f43f5e; }
-
-.rec-btn-send { color: var(--primary); font-size: 20px; }
-.rec-btn-send:hover { background: rgba(99,102,241,0.15); }
-
-/* Bubble de mensaje de audio */
-.audio-message {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 4px 0;
-}
-
-.audio-icon {
-    color: var(--primary);
-    font-size: 18px;
-    flex-shrink: 0;
-}
-
-.audio-message audio {
-    border-radius: 20px;
-    outline: none;
-    accent-color: var(--primary);
-}
-
-.input-container {
-    flex: 1;
-    background-color: var(--input-bg);
-    border-radius: 8px;
-    padding: 9px 12px;
-}
-
-.input-container input {
-    width: 100%;
-    background: transparent;
-    border: none;
-    color: var(--text-primary);
-    font-size: 15px;
-    outline: none;
-}
-
-/* v3.4.11: el campo de mensaje es un textarea que crece (Mayús+Enter = nueva línea) */
-.input-container textarea {
-    display: block;
-    width: 100%;
-    background: transparent;
-    border: none;
-    color: var(--text-primary);
-    font-family: inherit;
-    font-size: 15px;
-    line-height: 20px;
-    height: 20px;
-    max-height: 120px;
-    resize: none;
-    overflow-y: hidden;
-    outline: none;
-    padding: 0;
-    margin: 0;
-}
-
-/* --- Voice Recording UI --- */
-.chat-input-area.recording-mode>i,
-.chat-input-area.recording-mode>.input-container {
-    display: none !important;
-}
-
-#voice-recording-overlay {
-    display: none;
-    align-items: center;
-    justify-content: space-between;
-    width: 100%;
-    gap: 15px;
-    animation: fadeIn 0.3s ease;
-}
-
-.voice-rec-btn {
-    width: 42px;
-    height: 42px;
-    border-radius: 50%;
-    border: none;
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 18px;
-    transition: all 0.2s ease;
-    flex-shrink: 0;
-}
-
-.voice-rec-btn.cancel {
-    background-color: #f43f5e;
-    color: white;
-}
-
-.voice-rec-btn.cancel:hover {
-    background-color: #e11d48;
-    transform: scale(1.1);
-}
-
-.voice-rec-btn.send {
-    background-color: var(--primary);
-    color: white;
-}
-
-.voice-rec-btn.send:hover {
-    background-color: var(--primary-dark);
-    transform: scale(1.1);
-}
-
-.voice-rec-info {
-    flex: 1;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 12px;
-    background: var(--input-bg);
-    border-radius: 8px;
-    padding: 10px 16px;
-}
-
-.voice-rec-dot {
-    width: 12px;
-    height: 12px;
-    background-color: #f43f5e;
-    border-radius: 50%;
-    animation: voicePulse 1s infinite;
-}
-
-@keyframes voicePulse {
-
-    0%,
-    100% {
-        opacity: 1;
-        transform: scale(1);
+// Handle Page Visibility (Online/Away)
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+        presenceHeartbeat();
+    } else {
+        // We set to offline or away when tab is hidden to be more accurate
+        updateUserStatus("offline");
+    }
+});
+
+// Handle Window Close (pagehide también cubre el móvil al cerrar o cambiar de app)
+window.addEventListener('pagehide', () => {
+    if (auth.currentUser) {
+        db.collection("users").doc(auth.currentUser.uid).update({ status: "offline" }).catch(() => { });
+    }
+});
+window.addEventListener('beforeunload', (event) => {
+    if (auth.currentUser) {
+        // Use a synchronous-ish update or navigator.sendBeacon if needed,
+        // but for Firestore, a direct update usually works if not too many fields.
+        db.collection("users").doc(auth.currentUser.uid).update({
+            status: "offline",
+            lastSeen: firebase.firestore.FieldValue.serverTimestamp()
+        });
+    }
+});
+
+function showLoginScreen() {
+    currentUserData = null;
+    activeChatUser = null;
+    if (unsubscribeMessages) unsubscribeMessages();
+    if (unsubscribeUsers) unsubscribeUsers();
+    if (unsubscribeGroups) unsubscribeGroups();
+    groupsListenerActive = false;
+    stopParentalWatch();
+    stopTimeRequestsWatch();
+    lastUsageTick = 0;
+    lastActivatedChatUid = null;
+    draftsCache = null;
+    { const bo = document.getElementById('birthday-overlay'); if (bo) bo.style.display = 'none'; }
+    setPasswordVisible(false); // la contraseña vuelve a ocultarse al cerrar sesión
+    chatScreen.classList.remove('active');
+    loginScreen.classList.add('active');
+}
+
+// --- Alias / Display Name Helper ---
+function getDisplayName(user) {
+    return (user && user.alias && user.alias.trim()) ? user.alias.trim() : user.name;
+}
+
+// Foto de perfil personalizada (feature 4): si el usuario subió foto se usa esa,
+// si no, avatar generado con sus iniciales. Solo se aceptan URLs https.
+const AVATAR_DATA_RE = /^data:image\/jpeg;base64,[A-Za-z0-9+\/=]+$/;
+function isSafeAvatarUrl(u) {
+    return typeof u === 'string' &&
+        (u.startsWith('https://') || (u.length < 60000 && AVATAR_DATA_RE.test(u)));
+}
+
+function getAvatarUrl(user, bg = 'random', size = 100) {
+    if (user && isSafeAvatarUrl(user.photoURL)) {
+        return user.photoURL;
+    }
+    const name = user ? getDisplayName(user) : 'User';
+    return `https://ui-avatars.com/api/?name=${encodeURIComponent(name)}&background=${bg}&color=fff&size=${size}`;
+}
+
+function showChatScreen() {
+    const displayName = getDisplayName(currentUserData);
+    myProfileImg.src = getAvatarUrl(currentUserData, '00a884', 100);
+    const roleClass = `role-${currentUserData.role}`;
+    currentUserName.innerHTML = `${displayName} <span class="role-badge ${roleClass}">${currentUserData.role}</span>`;
+
+    btnAdminPanel.style.display = (currentUserData.role === 'admin' || currentUserData.role === 'super_admin') ? 'block' : 'none';
+
+    loginScreen.classList.remove('active');
+    chatScreen.classList.add('active');
+}
+
+// --- SEK-Time Call Logic ---
+
+btnVideoCall.addEventListener('click', () => startCall(false));
+btnVoiceCall.addEventListener('click', () => startCall(true));
+
+function startCall(audioOnly, isReceiver = false, remoteUser = null) {
+    const targetUser = isReceiver ? remoteUser : activeChatUser;
+    if (!targetUser) return;
+
+    // Verify Jitsi library availability
+    if (typeof JitsiMeetExternalAPI === 'undefined') {
+        alert("⚠️ Error: La librería de SEK-Time no se ha cargado correctamente. Por favor, recarga la página.");
+        console.error("JitsiMeetExternalAPI is not defined");
+        return;
     }
 
-    50% {
-        opacity: 0.4;
-        transform: scale(0.8);
+    callModal.classList.add('active');
+    incomingCallOverlay.classList.remove('active');
+    jitsiContainer.innerHTML = ''; // Clear previous calls
+
+    // Show loader
+    const loader = document.getElementById('jitsi-loader');
+    if (loader) loader.classList.remove('jitsi-hidden');
+
+    // Multi-stage safety nets for the loader
+    const loaderTimeoutFast = setTimeout(() => {
+        if (loader && !loader.classList.contains('jitsi-hidden')) {
+            console.warn("Jitsi: Connection taking longer than expected...");
+        }
+    }, 5000);
+
+    const loaderTimeoutFinal = setTimeout(() => {
+        if (loader) loader.classList.add('jitsi-hidden');
+        console.error("Jitsi: Connection timeout, hiding loader");
+    }, 15000);
+
+    try {
+        const domain = "meet.jit.si";
+        const ids = [auth.currentUser.uid, targetUser.uid].sort();
+        const roomName = `ChatSEK-${ids[0].substring(0, 8)}-${ids[1].substring(0, 8)}`;
+
+        const options = {
+            roomName: roomName,
+            width: '100%',
+            height: '100%',
+            parentNode: jitsiContainer,
+            userInfo: {
+                displayName: currentUserData.name
+            },
+            configOverwrite: {
+                prejoinPageEnabled: false,
+                prejoinConfig: { enabled: false },
+                startWithAudioMuted: false,
+                startWithVideoMuted: audioOnly,
+                disableDeepLinking: true,
+                enableWelcomePage: false,
+                enableClosePage: false
+            },
+            interfaceConfigOverwrite: {
+                SHOW_JITSI_WATERMARK: false,
+                DEFAULT_REMOTE_DISPLAY_NAME: 'Usuario SEK',
+                TOOLBAR_BUTTONS: [
+                    'microphone', 'camera', 'desktop', 'fullscreen',
+                    'fodeviceselection', 'hangup', 'profile', 'chat', 'settings', 'tileview'
+                ]
+            }
+        };
+
+        jitsiApi = new JitsiMeetExternalAPI(domain, options);
+
+        jitsiApi.addEventListeners({
+            readyToClose: endCall,
+            videoConferenceLeft: endCall,
+            videoConferenceJoined: () => {
+                console.log("SEK-Time: Conexión establecida correctamente");
+                clearTimeout(loaderTimeoutFast);
+                clearTimeout(loaderTimeoutFinal);
+                if (loader) loader.classList.add('jitsi-hidden');
+            },
+            participantJoined: (event) => {
+                console.log("SEK-Time: Participante unido:", event.displayName);
+            },
+            cameraError: (error) => {
+                console.error("SEK-Time: Error de cámara:", error);
+                alert("No se pudo acceder a la cámara. Revisa los permisos de tu navegador.");
+                if (loader) loader.classList.add('jitsi-hidden');
+            },
+            micError: (error) => {
+                console.error("SEK-Time: Error de micrófono:", error);
+            }
+        });
+
+        if (!isReceiver) {
+            const type = audioOnly ? "Llamada de voz" : "Videollamada";
+            sendMessage(`📞 ${type} iniciada. Únete ahora.`, 'call', audioOnly);
+        }
+    } catch (error) {
+        console.error("SEK-Time: Error crítico iniciando llamada:", error);
+        alert("Hubo un error al iniciar la llamada. Por favor, inténtalo de nuevo.");
+        clearTimeout(loaderTimeoutFast);
+        clearTimeout(loaderTimeoutFinal);
+        if (loader) loader.classList.add('jitsi-hidden');
+        endCall();
     }
 }
 
-#voice-rec-timer {
-    font-size: 16px;
-    font-weight: 500;
-    color: var(--text-primary);
-    font-variant-numeric: tabular-nums;
+function endCall() {
+    if (jitsiApi) {
+        jitsiApi.dispose();
+        jitsiApi = null;
+    }
+    jitsiContainer.innerHTML = '';
+    callModal.classList.remove('active');
 }
 
-/* Voice Message Bubble */
-.voice-message-bubble {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 200px;
+btnEndCall.addEventListener('click', endCall);
+
+// --- Incoming Call UI ---
+
+function handleIncomingCall(msg) {
+    if (processedCallIds.has(msg.id)) return;
+    processedCallIds.add(msg.id);
+
+    const caller = allUsers.find(u => u.uid === msg.senderId);
+    if (!caller) return;
+
+    const callerDisplayName = getDisplayName(caller);
+    callerName.textContent = callerDisplayName;
+    callerAvatar.src = getAvatarUrl(caller, 'random', 200);
+    callTypeText.textContent = msg.audioOnly ? "Llamada de voz entrante..." : "Videollamada entrante...";
+
+    incomingCallOverlay.classList.add('active');
+
+    // Button handlers for this specific call
+    btnAcceptCall.onclick = () => {
+        startCall(msg.audioOnly || false, true, caller);
+    };
+
+    btnDeclineCall.onclick = () => {
+        incomingCallOverlay.classList.remove('active');
+    };
+
+    // Auto-close after 30 seconds if not answered
+    setTimeout(() => {
+        incomingCallOverlay.classList.remove('active');
+    }, 30000);
 }
 
-.voice-message-bubble i {
-    color: rgba(255, 255, 255, 0.7);
-    font-size: 16px;
-    flex-shrink: 0;
-}
+// --- Admin Panel Logic ---
 
-.voice-message-bubble audio {
-    width: 100%;
-    height: 36px;
-    border-radius: 18px;
-}
+btnAdminPanel.addEventListener('click', () => {
+    adminModal.classList.add('active');
+    resetAdminForm();
+    renderAdminUserList();
+    prepareAdminTabs();
+});
 
-/* Tint audio controls for dark theme */
-.voice-message-bubble audio::-webkit-media-controls-panel {
-    background: rgba(255, 255, 255, 0.1);
-    border-radius: 18px;
-}
+closeAdminModal.addEventListener('click', () => adminModal.classList.remove('active'));
 
-/* --- SEK-Time Call Modal --- */
-.call-modal-content {
-    max-width: 1200px;
-    height: 90vh;
-    border-radius: 20px;
-    background-color: #f5faff;
-    display: flex;
-    flex-direction: column;
-}
+function resetAdminForm() {
+    editingUserId = null;
+    adminFormTitle.textContent = "Crear Nuevo Usuario";
+    adminFormSubmit.textContent = "Registrar Usuario";
+    adminFormCancel.style.display = "none";
+    document.getElementById('new-user-email').disabled = false;
+    passwordContainer.style.display = "block";
+    newUserPassword.required = true;
+    newUserPassword.type = "password";
+    newUserPassword.placeholder = "Contraseña";
+    adminCreateForm.reset();
 
-.call-modal-header {
-    background-color: #ffffff;
-    border: none;
-    padding: 15px 25px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-}
-
-.call-info {
-    display: flex;
-    align-items: center;
-    gap: 15px;
-    color: white;
-}
-
-.call-info i {
-    color: var(--primary);
-    font-size: 20px;
-}
-
-#jitsi-container {
-    flex: 1;
-    width: 100%;
-    height: 100%;
-}
-
-.btn-danger-circle {
-    width: 50px;
-    height: 50px;
-    background-color: #f43f5e;
-    border: none;
-    border-radius: 50%;
-    color: white;
-    font-size: 20px;
-    cursor: pointer;
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    transition: transform 0.2s, background-color 0.2s;
-}
-
-.btn-danger-circle:hover {
-    background-color: #e11d48;
-    transform: scale(1.1);
-}
-
-.chat-header-actions i#btn-video-call:hover,
-.chat-header-actions i#btn-voice-call:hover {
-    color: var(--primary);
-}
-
-/* Spinner for Jitsi loading */
-#jitsi-loader {
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 15px;
-    color: var(--text-secondary);
-    z-index: 10;
-    transition: opacity 0.3s;
-}
-
-#jitsi-loader.jitsi-hidden {
-    display: none;
-    opacity: 0;
-}
-
-.spinner {
-    width: 40px;
-    height: 40px;
-    border: 4px solid rgba(255, 255, 255, 0.1);
-    border-left-color: var(--primary);
-    border-radius: 50%;
-    animation: spin 1s linear infinite;
-}
-
-@keyframes spin {
-    to {
-        transform: rotate(360deg);
+    if (currentUserData.role === 'super_admin') {
+        optRoleAdmin.style.display = 'block';
+        optRoleSuperAdmin.style.display = 'block';
+    } else {
+        optRoleAdmin.style.display = 'none';
+        optRoleSuperAdmin.style.display = 'none';
+        document.getElementById('new-user-role').value = 'usuario';
     }
 }
 
-/* --- Ringing / Incoming Call Overlay --- */
-.calling-overlay {
-    position: fixed;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 100%;
-    background-color: rgba(15, 23, 42, 0.95);
-    z-index: 3000;
-    display: none;
-    justify-content: center;
-    align-items: center;
-    backdrop-filter: blur(10px);
+adminFormCancel.addEventListener('click', resetAdminForm);
+
+function renderAdminUserList() {
+    adminUserList.innerHTML = '';
+    const allRegistered = [currentUserData, ...allUsers];
+
+    allRegistered.forEach(user => {
+        const item = document.createElement('div');
+        item.className = 'admin-user-item';
+        const roleClass = `role-${user.role}`;
+        const isSelf = user.uid === auth.currentUser.uid;
+        const isSuperAdmin = currentUserData.role === 'super_admin';
+        const targetIsSuperAdmin = user.role === 'super_admin';
+        const isDisabled = user.disabled === true;
+
+        let actions = `<div class="user-actions">`;
+
+        // Editar: solo super_admin puede editar a cualquiera
+        if (isSuperAdmin) {
+            actions += `<i class="fas fa-edit" onclick="startEditUser('${user.uid}')" style="color: var(--primary);" title="Editar"></i>`;
+        }
+
+        // Encender/Apagar: solo super_admin, no puede apagarse a sí mismo ni a otros super_admin
+        if (isSuperAdmin && !isSelf && !targetIsSuperAdmin) {
+            const powerColor = isDisabled ? '#22c55e' : '#f43f5e';
+            const powerIcon = isDisabled ? 'fa-toggle-on' : 'fa-toggle-off';
+            const powerTitle = isDisabled ? 'Activar usuario' : 'Desactivar usuario';
+            actions += `<i class="fas ${powerIcon}" onclick="toggleUserDisabled('${user.uid}', ${isDisabled})" style="color: ${powerColor}; font-size: 20px;" title="${powerTitle}"></i>`;
+        }
+
+        // Borrar y resetear strikes: solo super_admin, no puede borrarse a sí mismo
+        if (isSuperAdmin && !isSelf) {
+            actions += `<i class="fas fa-trash-alt" onclick="deleteUser('${user.uid}')" style="color: #f43f5e;" title="Borrar"></i>`;
+            if (user.strikes > 0 || user.banUntil) {
+                actions += `<i class="fas fa-undo" onclick="resetStrikes('${user.uid}')" style="color: #10b981;" title="Resetear Faltas"></i>`;
+            }
+        }
+
+        actions += `</div>`;
+
+        const disabledBadge = isDisabled ? `<span class="role-badge" style="background:#f43f5e;">desactivado</span>` : '';
+
+        item.innerHTML = `
+            <div>
+                <strong>${user.name}</strong> <span style="font-size:12px;color:var(--text-secondary)">(${user.email})</span>
+                <span class="role-badge ${roleClass}">${user.role}</span>
+                ${disabledBadge}
+            </div>
+            ${actions}
+        `;
+        if (isDisabled) item.style.opacity = '0.5';
+        adminUserList.appendChild(item);
+    });
 }
 
-.calling-overlay.active {
-    display: flex;
-    animation: fadeIn 0.4s;
+window.startEditUser = (uid) => {
+    const user = [currentUserData, ...allUsers].find(u => u.uid === uid);
+    if (!user) return;
+
+    editingUserId = uid;
+    adminFormTitle.textContent = "Editando: " + user.name;
+    adminFormSubmit.textContent = "Guardar Cambios";
+    adminFormCancel.style.display = "block";
+
+    document.getElementById('new-user-name').value = user.name;
+    document.getElementById('new-user-email').value = user.email;
+    document.getElementById('new-user-email').disabled = true;
+    document.getElementById('new-user-role').value = user.role;
+
+    // V2 FIX: Never display or load stored passwords.
+    // Passwords are managed exclusively by Firebase Auth.
+    passwordContainer.style.display = "none";
+    newUserPassword.required = false;
+    newUserPassword.value = "";
+};
+
+
+// ---- Crear cuentas sin cerrar la sesión del administrador (v3.4.15) ----
+const APP_CHECK_SITE_KEY = '6LdyqYMsAAAAAPjGQD-PSjuIjarpCBXO-E-sw9sW';
+async function createAccountWithoutLogout(email, password) {
+    let sec;
+    try {
+        sec = firebase.app('Secondary');
+    } catch (_) {
+        sec = firebase.initializeApp(firebaseConfig, 'Secondary');
+        try {
+            if (typeof firebase.appCheck === 'function') {
+                firebase.appCheck(sec).activate(new firebase.appCheck.ReCaptchaV3Provider(APP_CHECK_SITE_KEY), true);
+            }
+        } catch (eAc) { console.warn('App Check (segunda instancia):', eAc.message); }
+    }
+    const secAuth = sec.auth();
+    try { await secAuth.setPersistence(firebase.auth.Auth.Persistence.NONE); } catch (_) { /* no crítico */ }
+    const cred = await secAuth.createUserWithEmailAndPassword(email, password);
+    const uid = cred.user.uid;
+    try { await secAuth.signOut(); } catch (_) { /* no crítico */ }
+    return uid;
 }
 
-.calling-container {
-    text-align: center;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 30px;
+// Método antiguo (solo si App Check bloquea el nuevo): cierra la sesión del admin y pide su contraseña.
+async function createAccountLegacy(email, password) {
+    const adminEmail = auth.currentUser.email;
+    const adminPasswordInput = prompt(
+        `Para crear el usuario "${email}", introduce tu contraseña de administrador para restaurar tu sesión:`
+    );
+    if (!adminPasswordInput) throw new Error('Creación cancelada.');
+    isCreatingUser = true; // ignora la sesión momentánea de la cuenta nueva (ver onAuthStateChanged)
+    const cred = await auth.createUserWithEmailAndPassword(email, password);
+    const newUid = cred.user.uid;
+    await auth.signOut();
+    isCreatingUser = false;
+    await auth.signInWithEmailAndPassword(adminEmail, adminPasswordInput);
+    return newUid;
 }
 
-.caller-avatar {
-    width: 150px;
-    height: 150px;
-    border-radius: 50%;
-    border: 5px solid var(--primary);
-    box-shadow: 0 0 30px rgba(99, 102, 241, 0.4);
-    animation: pulse 2s infinite;
+window.deleteUser = async (uid) => {
+    if (!confirm("¿Seguro que quieres borrar este usuario? Se eliminará su cuenta de acceso permanentemente.")) return;
+    try {
+        // 1. Marca de "cuenta eliminada": impide que la cuenta de acceso (si sigue viva) vuelva a crear su ficha
+        await db.collection("deletedUsers").doc(uid).set({
+            uid: uid,
+            deletedBy: currentUserData ? currentUserData.uid : null,
+            deletedAt: firebase.firestore.FieldValue.serverTimestamp()
+        });
+
+        // 2. Borrar la ficha de Firestore
+        await db.collection("users").doc(uid).delete();
+
+        // 3. Borrar la cuenta de Firebase Auth con la Cloud Function 'deleteAuthUser' (si está desplegada)
+        let authDeleted = false;
+        try {
+            if (typeof firebase.functions === 'function') {
+                await firebase.functions().httpsCallable('deleteAuthUser')({ uid });
+                authDeleted = true;
+            }
+        } catch (fnErr) {
+            console.warn("Cloud Function 'deleteAuthUser' no disponible:", fnErr);
+        }
+
+        if (authDeleted) {
+            alert("Usuario eliminado por completo (ficha y cuenta de acceso).");
+        } else {
+            alert("Usuario eliminado de la app.\nSu cuenta de acceso sigue en Firebase, pero ya NO puede entrar: verá \"Cuenta eliminada\".\nSi quieres quitarla del todo, bórrala en Firebase → Authentication → Usuarios.");
+        }
+    } catch (e) {
+        alert("Error: " + e.message);
+    }
+};
+
+window.toggleUserDisabled = async (uid, currentlyDisabled) => {
+    const action = currentlyDisabled ? 'activar' : 'desactivar';
+    if (!confirm(`¿Seguro que quieres ${action} este usuario?`)) return;
+    try {
+        await db.collection("users").doc(uid).update({
+            disabled: !currentlyDisabled
+        });
+        renderAdminUserList();
+    } catch (e) {
+        alert("Error: " + e.message);
+    }
+};
+
+window.resetStrikes = async (uid) => {
+    if (!confirm("¿Deseas resetear las faltas y el ban de este usuario?")) return;
+    try {
+        await db.collection("users").doc(uid).update({
+            strikes: 0,
+            banUntil: null
+        });
+        alert("Faltas reseteadas con éxito.");
+    } catch (e) {
+        alert("Error: " + e.message);
+    }
+};
+
+adminCreateForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = document.getElementById('new-user-name').value.trim();
+    const email = document.getElementById('new-user-email').value.trim();
+    const password = newUserPassword.value;
+    const role = document.getElementById('new-user-role').value;
+
+    try {
+        if (editingUserId) {
+            // V2 FIX: Only update name and role — never store or touch passwords.
+            const updateData = { name: name, role: role };
+            await db.collection("users").doc(editingUserId).update(updateData);
+            alert("Usuario actualizado");
+        } else {
+            // v3.4.15: la cuenta se crea con una SEGUNDA instancia de Firebase, así tu sesión
+            // de administrador nunca se cierra y ya no hace falta escribir tu contraseña.
+            let newUid;
+            try {
+                newUid = await createAccountWithoutLogout(email, password);
+            } catch (e1) {
+                // Plan B: si App Check bloquea la segunda instancia, se usa el método antiguo (pide contraseña)
+                if (/app-check|appcheck/i.test((e1.code || '') + ' ' + (e1.message || ''))) {
+                    newUid = await createAccountLegacy(email, password);
+                } else {
+                    throw e1;
+                }
+            }
+
+            // Nunca se guarda la contraseña en Firestore.
+            try {
+                await db.collection("users").doc(newUid).set({
+                    uid: newUid,
+                    email: email,
+                    name: name,
+                    role: role,
+                    status: "offline",
+                    phoneNumber: await generateUniquePhoneNumber(),
+                    lastSeen: firebase.firestore.FieldValue.serverTimestamp()
+                });
+            } catch (e2) {
+                throw new Error("La cuenta de acceso se creó, pero no se pudo guardar su ficha (" + e2.message + "). Bórrala en Firebase → Authentication → Usuarios y vuelve a crearla.");
+            }
+            alert("Usuario registrado: " + email);
+        }
+        resetAdminForm();
+    } catch (err) {
+        console.error("Error completo en Admin Panel:", err);
+        // Por si el método antiguo dejó abierta la sesión de la cuenta nueva
+        isCreatingUser = false;
+        if (auth.currentUser && currentUserData && auth.currentUser.uid !== currentUserData.uid) {
+            try { await auth.signOut(); } catch (e3) { /* nada más que hacer */ }
+        }
+        if (err.code === 'auth/too-many-requests') {
+            alert("⚠️ BLOQUEO TEMPORAL DE FIREBASE:\nHas realizado demasiadas solicitudes de creación de usuario seguidas.\n\nPor seguridad, Firebase ha bloqueado tu IP unos minutos. Espera 5-10 minutos e inténtalo de nuevo, o prueba a cambiar de red (datos móviles).");
+        } else {
+            alert("Error: " + err.message);
+        }
+    }
+});
+
+// --- Chat Listeners ---
+
+function setupUsersListener() {
+    unsubscribeUsers = db.collection("users").onSnapshot((snapshot) => {
+        const prevTypingAt = new Map(allUsers.map(u => [u.uid, u.typingAt]));
+        allUsers = [];
+        snapshot.forEach(doc => {
+            if (doc.id !== auth.currentUser.uid) {
+                const u = { uid: doc.id, ...doc.data() };
+                allUsers.push(u);
+                // Feature 1: no dependemos del reloj del otro dispositivo; anotamos CUÁNDO
+                // vimos cambiar su typingAt y lo damos por vigente unos segundos.
+                if (u.typingTo && prevTypingAt.has(u.uid) && u.typingAt !== prevTypingAt.get(u.uid)) {
+                    typingSeenAt[u.uid] = Date.now();
+                }
+            } else {
+                currentUserData = { uid: doc.id, ...doc.data() };
+            }
+        });
+        renderContacts();
+        // Antes se re-suscribían los grupos en CADA cambio de presencia (muy pesado,
+        // y con el indicador de escritura habría sido peor). Una sola vez basta:
+        // el listener de grupos ya es en vivo.
+        if (!groupsListenerActive) {
+            groupsListenerActive = true;
+            setupGroupsListener();
+        }
+        if (activeChatUser && !activeChatUser.isGroup) {
+            const updatedActive = allUsers.find(u => u.uid === activeChatUser.uid);
+            if (updatedActive) {
+                activeChatUser = updatedActive;
+                updateHeaderStatus();
+            }
+        }
+        if (adminModal.classList.contains('active')) renderAdminUserList();
+    });
 }
 
-@keyframes pulse {
-    0% {
-        transform: scale(1);
-        box-shadow: 0 0 0 0 rgba(99, 102, 241, 0.4);
+function setupGroupsListener() {
+    if (unsubscribeGroups) unsubscribeGroups();
+    unsubscribeGroups = db.collection("groups")
+        .where("members", "array-contains", auth.currentUser.uid)
+        .onSnapshot((snapshot) => {
+            allGroups = [];
+            snapshot.forEach(doc => {
+                allGroups.push({ uid: doc.id, ...doc.data(), isGroup: true });
+            });
+            // Keep the group-messages listener (in setupMessagesListener) in sync
+            // with the current list of groups the user belongs to.
+            if (typeof window._resubscribeGroupMessages === 'function') {
+                window._resubscribeGroupMessages();
+            }
+            renderContacts();
+            if (activeChatUser && activeChatUser.isGroup) {
+                const updatedActive = allGroups.find(g => g.uid === activeChatUser.uid);
+                if (updatedActive) {
+                    activeChatUser = updatedActive;
+                    updateHeaderStatus();
+                    renderPinnedBar();
+                }
+            }
+        });
+}
+
+function updateHeaderStatus() {
+    if (!activeChatUser) return;
+
+    // Feature 1: indicador de escritura
+    const typingText = getTypingText(activeChatUser);
+    if (typingText) {
+        chatStatus.classList.add('online');
+        chatStatus.innerHTML = `<span class="typing-inline">${escapeHtml(typingText)}<span class="typing-dots"><span></span><span></span><span></span></span></span>`;
+        return;
     }
 
-    70% {
-        transform: scale(1.05);
-        box-shadow: 0 0 0 20px rgba(99, 102, 241, 0);
+    if (activeChatUser.isGroup) {
+        chatStatus.textContent = `${activeChatUser.members.length} miembros`;
+        chatStatus.classList.remove('online');
+        return;
     }
 
-    100% {
-        transform: scale(1);
-        box-shadow: 0 0 0 0 rgba(99, 102, 241, 0);
-    }
-}
+    if (isUserOnline(activeChatUser)) {
+        chatStatus.innerHTML = `<span class="status-dot"></span> en línea`;
+        chatStatus.classList.add('online');
+    } else {
+        chatStatus.classList.remove('online');
+        if (activeChatUser.lastSeen) {
+            const date = activeChatUser.lastSeen.toDate();
+            const now = new Date();
+            const diffMs = now - date;
+            const diffMins = Math.floor(diffMs / 60000);
 
-.calling-text h2 {
-    font-size: 32px;
-    margin-bottom: 10px;
-    color: white;
-}
+            let timeStr;
+            if (diffMins < 1) {
+                timeStr = 'hace un momento';
+            } else {
+                const hh = date.getHours().toString().padStart(2, '0');
+                const mm = date.getMinutes().toString().padStart(2, '0');
+                const isToday = date.toDateString() === now.toDateString();
+                const yesterday = new Date(now); yesterday.setDate(now.getDate() - 1);
+                const isYesterday = date.toDateString() === yesterday.toDateString();
 
-.calling-text p {
-    color: var(--text-secondary);
-    font-size: 18px;
-    letter-spacing: 1px;
-}
-
-.calling-actions {
-    display: flex;
-    gap: 40px;
-}
-
-.btn-call-action {
-    width: 70px;
-    height: 70px;
-    border-radius: 50%;
-    border: none;
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    font-size: 24px;
-    color: white;
-    cursor: pointer;
-    transition: all 0.3s;
-}
-
-.btn-call-action.accept {
-    background-color: #22c55e;
-}
-
-.btn-call-action.accept:hover {
-    background-color: #16a34a;
-    transform: scale(1.1) rotate(15deg);
-}
-
-.btn-call-action.decline {
-    background-color: #f43f5e;
-}
-
-.btn-call-action.decline:hover {
-    background-color: #e11d48;
-    transform: scale(1.1) rotate(-15deg);
-}
-
-/* --- Version Label --- */
-.app-version {
-    position: absolute;
-    top: 10px;
-    right: 170px;
-    font-size: 11px;
-    color: var(--text-secondary);
-    background: rgba(0, 0, 0, 0.3);
-    padding: 4px 10px;
-    border-radius: 20px;
-    pointer-events: none;
-    z-index: 100;
-    letter-spacing: 0.5px;
-    backdrop-filter: blur(4px);
-}
-
-/* --- Inactivity Modal --- */
-#idle-modal .modal-content {
-    max-width: 400px;
-    height: auto;
-    padding: 40px;
-    text-align: center;
-    gap: 20px;
-    border: 2px solid var(--primary);
-    box-shadow: 0 0 50px rgba(99, 102, 241, 0.4);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-}
-
-#idle-modal i {
-    font-size: 60px;
-    color: var(--primary);
-    margin-bottom: 5px;
-}
-
-#idle-modal h2 {
-    font-size: 26px;
-    color: white;
-    font-weight: 600;
-}
-
-#idle-modal p {
-    color: var(--text-secondary);
-    font-size: 16px;
-    line-height: 1.5;
-}
-
-#idle-timer-display {
-    display: block;
-    margin: 15px 0;
-    font-weight: 700;
-    color: var(--primary);
-    font-size: 32px;
-    letter-spacing: 2px;
-    font-family: monospace;
-}
-
-.btn-idle-confirm {
-    width: 100%;
-}
-
-/* --- Group Modal --- */
-.member-selection-list {
-    max-height: 300px;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    margin-top: 15px;
-    padding: 10px;
-    background: var(--bg-color);
-    border-radius: 8px;
-}
-
-.member-item {
-    display: flex;
-    align-items: center;
-    gap: 15px;
-    padding: 10px;
-    background: var(--bg-panel);
-    border-radius: 8px;
-    cursor: pointer;
-    transition: background 0.2s;
-}
-
-.member-item:hover {
-    background: var(--bg-hover);
-}
-
-.member-item input[type="checkbox"] {
-    width: 18px;
-    height: 18px;
-    cursor: pointer;
-}
-
-.member-item label {
-    flex: 1;
-    cursor: pointer;
-    font-size: 15px;
-}
-
-.group-badge {
-    background-color: var(--primary);
-    color: white;
-    font-size: 10px;
-    padding: 2px 6px;
-    border-radius: 4px;
-    margin-left: 8px;
-    text-transform: uppercase;
-}
-
-/* --- Pinned Chats --- */
-.btn-pin {
-    color: var(--text-secondary);
-    font-size: 12px;
-    margin-left: 10px;
-    cursor: pointer;
-    transition: all 0.2s;
-    opacity: 0.3;
-}
-
-.contact-item:hover .btn-pin {
-    opacity: 1;
-}
-
-.btn-pin.active {
-    color: #a855f7;
-    /* Violet */
-    opacity: 1;
-    transform: rotate(-45deg);
-}
-
-.contact-item.pinned {
-    border-left: 4px solid #a855f7;
-    background-color: rgba(168, 85, 247, 0.05);
-}
-
-.contact-name-time {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 3px;
-}
-
-/* --- Dial Pad (Marcador) --- */
-.dialpad-content {
-    max-width: 320px !important;
-    text-align: center;
-}
-
-.dialpad-display {
-    background: rgba(255, 255, 255, 0.05);
-    border-radius: 12px;
-    padding: 20px;
-    margin: 20px 0;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    height: 60px;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-}
-
-#dialpad-number {
-    font-size: 32px;
-    font-weight: 600;
-    letter-spacing: 2px;
-    color: var(--primary);
-    flex: 1;
-}
-
-#btn-dialpad-delete {
-    font-size: 20px;
-    color: var(--text-secondary);
-    cursor: pointer;
-    padding: 10px;
-}
-
-.dialpad-grid {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 15px;
-    margin-bottom: 25px;
-}
-
-.dial-btn {
-    width: 65px;
-    height: 65px;
-    border-radius: 50%;
-    background: rgba(255, 255, 255, 0.05);
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    font-size: 24px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: all 0.2s;
-    user-select: none;
-    margin: 0 auto;
-}
-
-.dial-btn:hover {
-    background: rgba(255, 255, 255, 0.15);
-    transform: scale(1.05);
-}
-
-.dial-btn:active {
-    transform: scale(0.95);
-    background: var(--primary);
-    color: white;
-}
-
-.dial-btn-empty {
-    background: transparent;
-    cursor: default;
-}
-
-.dial-btn-empty:hover {
-    background: transparent;
-    transform: none;
-}
-
-.btn-dial-call {
-    width: 100%;
-    padding: 15px;
-    border-radius: 30px;
-    background: #25d366;
-    /* WhatsApp Green */
-    color: white;
-    border: none;
-    font-size: 18px;
-    font-weight: 600;
-    cursor: pointer;
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    gap: 10px;
-    transition: all 0.3s;
-}
-
-.btn-dial-call:hover {
-    background: #128c7e;
-    box-shadow: 0 4px 15px rgba(37, 211, 102, 0.4);
-}
-
-
-.dial-error {
-    color: #ef4444;
-    font-size: 14px;
-    margin-top: 15px;
-    height: 20px;
-}
-
-.contact-phone {
-    font-size: 11px;
-    color: var(--text-secondary);
-    opacity: 0.6;
-    display: block;
-    margin-top: 2px;
-}
-
-/* Mobile adjustments for dialpad */
-@media (max-width: 768px) {
-    .dialpad-content {
-        width: 85% !important;
-        padding: 25px !important;
-    }
-
-    .dial-btn {
-        width: 60px;
-        height: 60px;
+                if (isToday) timeStr = `hoy a las ${hh}:${mm}`;
+                else if (isYesterday) timeStr = `ayer a las ${hh}:${mm}`;
+                else timeStr = `${date.getDate()}/${date.getMonth() + 1} a las ${hh}:${mm}`;
+            }
+            chatStatus.textContent = `última vez ${timeStr}`;
+        } else {
+            chatStatus.textContent = 'desconectado';
+        }
     }
 }
 
-/* --- Directory Modal --- */
-.directory-list {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    margin-top: 20px;
-    padding-right: 5px;
-}
-
-.directory-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 15px;
-    background: var(--bg-color);
-    border-radius: 12px;
-    border: 1px solid var(--border-color);
-    transition: all 0.2s ease;
-}
-
-.directory-item:hover {
-    background: var(--bg-hover);
-    transform: translateY(-2px);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
-}
-
-.directory-item-info {
-    display: flex;
-    align-items: center;
-    gap: 15px;
-}
-
-.directory-item img {
-    width: 45px;
-    height: 45px;
-    border-radius: 50%;
-}
-
-.directory-item-text h4 {
-    font-size: 16px;
-    margin-bottom: 2px;
-}
-
-.directory-item-text span {
-    font-size: 13px;
-    color: var(--primary);
-    font-weight: 600;
-}
-
-.btn-directory-action {
-    background: var(--bg-panel);
-    color: var(--text-primary);
-    border: 1px solid var(--border-color);
-    padding: 8px 15px;
-    border-radius: 20px;
-    font-size: 13px;
-    cursor: pointer;
-    transition: all 0.2s;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-}
-
-.btn-directory-action:hover {
-    background: var(--primary);
-    border-color: var(--primary);
-    color: white;
-}
-
-/* --- WhatsApp Features (v2.17) --- */
-.emoji-picker {
-    position: absolute;
-    bottom: 80px;
-    left: 20px;
-    background: var(--bg-panel);
-    border: 1px solid var(--border-color);
-    border-radius: 12px;
-    padding: 10px;
-    display: grid;
-    grid-template-columns: repeat(6, 1fr);
-    gap: 8px;
-    box-shadow: 0 5px 20px rgba(0, 0, 0, 0.3);
-    z-index: 1000;
-    width: 250px;
-    max-height: 200px;
-    overflow-y: auto;
-}
-
-.emoji-item {
-    font-size: 20px;
-    cursor: pointer;
-    text-align: center;
-    padding: 5px;
-    border-radius: 6px;
-    transition: background 0.2s;
-}
-
-.emoji-item:hover {
-    background: var(--bg-hover);
-}
-
-#chat-input-area {
-    position: relative;
-}
-
-/* ══════════════════════════════════════════════════════════════════════
-   NUEVAS FUNCIONES v3.4.9
-   ══════════════════════════════════════════════════════════════════════ */
-
-/* --- 1. Indicador de escritura --- */
-.typing-inline {
-    color: var(--primary);
-    font-style: italic;
-}
-
-.typing-dots {
-    display: inline-flex;
-    gap: 2px;
-    margin-left: 3px;
-    vertical-align: middle;
-}
-
-.typing-dots span {
-    width: 4px;
-    height: 4px;
-    border-radius: 50%;
-    background-color: var(--primary);
-    animation: typingBounce 1.2s infinite ease-in-out;
-}
-
-.typing-dots span:nth-child(2) { animation-delay: 0.15s; }
-.typing-dots span:nth-child(3) { animation-delay: 0.3s; }
-
-@keyframes typingBounce {
-    0%, 60%, 100% { transform: translateY(0); opacity: 0.5; }
-    30% { transform: translateY(-3px); opacity: 1; }
-}
-
-/* --- 2. Ticks de lectura --- */
-.msg-ticks {
-    font-size: 11px;
-    margin-left: 4px;
-    letter-spacing: -2px;
-    display: inline-block;
-    color: rgba(255, 255, 255, 0.75);
-}
-
-.msg-ticks.read {
-    color: #34c7ff;
-}
-
-/* --- 3. Reacciones --- */
-.message.has-reactions {
-    margin-bottom: 14px;
-}
-
-.message-reactions {
-    position: absolute;
-    bottom: -13px;
-    display: flex;
-    gap: 3px;
-    background: var(--bg-panel);
-    border: 1px solid var(--border-color);
-    border-radius: 12px;
-    padding: 1px 6px;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
-    font-size: 12px;
-    line-height: 18px;
-    z-index: 3;
-    color: var(--text-primary);
-}
-
-.message.sent .message-reactions { right: 8px; }
-.message.received .message-reactions { left: 8px; }
-
-.message-reactions .reaction-count {
-    font-size: 11px;
-    color: var(--text-secondary);
-}
-
-.message-reactions .mine {
-    font-weight: 700;
-}
-
-.reaction-picker {
-    position: absolute;
-    bottom: 100%;
-    margin-bottom: 6px;
-    background: var(--bg-panel);
-    border: 1px solid var(--border-color);
-    border-radius: 24px;
-    padding: 6px 10px;
-    display: flex;
-    gap: 8px;
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
-    z-index: 60;
-    animation: fadeIn 0.15s ease;
-}
-
-.message.sent .reaction-picker { right: 0; }
-.message.received .reaction-picker { left: 0; }
-
-.reaction-picker span {
-    font-size: 21px;
-    cursor: pointer;
-    transition: transform 0.15s;
-    line-height: 1;
-    user-select: none;
-}
-
-.reaction-picker span:hover { transform: scale(1.3); }
-.reaction-picker span.selected { transform: scale(1.25); filter: drop-shadow(0 0 3px var(--primary)); }
-
-.message { -webkit-touch-callout: none; }
-
-/* --- 4. Foto de perfil --- */
-.avatar-preview-large {
-    width: 96px;
-    height: 96px;
-    border-radius: 50%;
-    object-fit: cover;
-    display: block;
-    margin: 0 auto 12px auto;
-    border: 3px solid var(--primary);
-}
-
-.avatar-actions {
-    display: flex;
-    gap: 8px;
-    justify-content: center;
-    margin-bottom: 16px;
-}
-
-.avatar-actions button {
-    background: var(--input-bg);
-    color: var(--text-primary);
-    border: 1px solid var(--border-color);
-    border-radius: 8px;
-    padding: 7px 12px;
-    font-size: 13px;
-    cursor: pointer;
-}
-
-.avatar-actions button:hover { background: var(--bg-hover); }
-.avatar-actions button:disabled { opacity: 0.5; cursor: wait; }
-
-#my-profile-img,
-.contact-item img,
-#active-contact-img {
-    object-fit: cover;
-}
-
-/* --- 5. Editado visible en mensajes recibidos --- */
-.message.received .edited-tag {
-    color: var(--text-secondary);
-}
-
-/* --- 6. Buscar dentro de un chat --- */
-.chat-search-bar {
-    display: none;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 14px;
-    background: var(--bg-panel);
-    border-bottom: 1px solid var(--border-color);
-}
-
-.chat-search-bar.active { display: flex; }
-
-.chat-search-bar input {
-    flex: 1;
-    min-width: 0;
-    border: 1px solid var(--border-color);
-    background: var(--input-bg);
-    color: var(--text-primary);
-    padding: 8px 12px;
-    border-radius: 8px;
-    font-size: 14px;
-    outline: none;
-}
-
-.chat-search-bar input:focus { border-color: var(--primary); }
-
-.chat-search-bar i {
-    cursor: pointer;
-    color: var(--text-secondary);
-    padding: 7px;
-    border-radius: 6px;
-}
-
-.chat-search-bar i:hover {
-    background: var(--bg-hover);
-    color: var(--primary);
-}
-
-.chat-search-count {
-    font-size: 12px;
-    color: var(--text-secondary);
-    white-space: nowrap;
-    min-width: 44px;
-    text-align: center;
-}
-
-.message.search-match {
-    outline: 2px solid var(--primary);
-    outline-offset: 2px;
-}
-
-.message.search-match-current {
-    outline: 2px solid #f59e0b;
-    box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.25);
-}
-
-#btn-chat-search { cursor: pointer; }
-
-/* --- 7. Modo oscuro --- */
-[data-theme="dark"] {
-    --bg-color: #0b1220;
-    --bg-panel: #111827;
-    --bg-hover: #1f2937;
-    --primary: #3b9eff;
-    --primary-dark: #2563eb;
-    --text-primary: #e5e7eb;
-    --text-secondary: #94a3b8;
-    --border-color: #243044;
-    --msg-in: #1e293b;
-    --msg-out: #2563eb;
-    --msg-text: #ffffff;
-    --input-bg: #1a2332;
-    --app-bg: #060a13;
-}
-
-[data-theme="dark"] #login-screen {
-    background: linear-gradient(135deg, #060a13 0%, #0b1220 100%);
-}
-
-[data-theme="dark"] .reply-preview {
-    background-color: rgba(59, 158, 255, 0.15);
-}
-
-.header-actions { position: relative; }
-
-.header-actions .theme-toggle-btn,
-.header-actions .sound-btn {
-    cursor: pointer;
-}
-
-/* --- 8. Sonidos de notificación --- */
-.sound-settings-menu {
-    position: absolute;
-    top: 36px;
-    right: 0;
-    background: var(--bg-panel);
-    border: 1px solid var(--border-color);
-    border-radius: 10px;
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3);
-    padding: 10px;
-    display: none;
-    flex-direction: column;
-    gap: 4px;
-    z-index: 200;
-    min-width: 210px;
-    color: var(--text-primary);
-}
-
-.sound-settings-menu.active { display: flex; }
-
-.sound-settings-menu .sound-title {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-secondary);
-    padding: 2px 6px 4px;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-}
-
-.sound-settings-menu label {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 13px;
-    cursor: pointer;
-    padding: 5px 6px;
-    border-radius: 6px;
-}
-
-.sound-settings-menu label:hover { background: var(--bg-hover); }
-
-.sound-settings-menu input[type="range"] {
-    width: 100%;
-    accent-color: var(--primary);
-}
-
-.sound-settings-menu hr {
-    border: none;
-    border-top: 1px solid var(--border-color);
-    margin: 4px 0;
-}
-
-/* --- Notas de voz bajo demanda (v3.4.10) --- */
-.voice-play-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    background: rgba(255, 255, 255, 0.18);
-    color: inherit;
-    border: 1px solid rgba(255, 255, 255, 0.35);
-    border-radius: 18px;
-    padding: 8px 14px;
-    font-size: 13.5px;
-    cursor: pointer;
-}
-
-.message.received .voice-play-btn {
-    background: var(--input-bg);
-    border-color: var(--border-color);
-    color: var(--text-primary);
-}
-
-.voice-play-btn.playing { box-shadow: 0 0 0 2px var(--primary); }
-.voice-play-btn:disabled { opacity: 0.7; cursor: wait; }
-
-
-/* --- Ojo para ver la contraseña en el login (v3.4.11) --- */
-.input-group.has-toggle input {
-    padding-right: 48px;
-}
-
-.input-group .password-toggle {
-    position: absolute;
-    right: 6px;
-    background: none;
-    border: none;
-    cursor: pointer;
-    padding: 9px 10px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--text-secondary);
-    border-radius: 8px;
-}
-
-.input-group .password-toggle svg {
-    display: block;
-    width: 20px;
-    height: 20px;
-}
-
-.input-group .password-toggle svg[hidden] {
-    display: none;
-}
-
-.input-group .password-toggle:hover,
-.input-group .password-toggle:focus-visible {
-    color: var(--primary);
-}
-
-/* Edge dibuja su propio ojo en los campos de contraseña: se oculta para no duplicarlo */
-input[type="password"]::-ms-reveal,
-input[type="password"]::-ms-clear {
-    display: none;
-}
-
-/* =========================================================
-   v3.4.13 - Toques de vida (sin cambiar la paleta de colores)
-   ========================================================= */
-
-/* Icono de cerrar sesion (imagen propia) */
-.header-actions .logout-icon {
-    width: 30px;
-    height: 30px;
-    border-radius: 50%;
-    cursor: pointer;
-    flex-shrink: 0;
-    align-self: center;
-    box-shadow: 0 2px 6px rgba(66, 165, 245, 0.35);
-    transition: transform 0.25s cubic-bezier(.34, 1.56, .64, 1), box-shadow 0.25s;
-}
-.header-actions .logout-icon:hover {
-    transform: scale(1.15) rotate(-8deg);
-    box-shadow: 0 4px 12px rgba(66, 165, 245, 0.55);
-}
-.header-actions .logout-icon:active { transform: scale(0.92); }
-.header-actions .logout-icon:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
-
-/* Iconos de la cabecera: rebotan y se tiñen de azul */
-.header-actions i,
-.chat-header-actions i,
-.chat-input-area i {
-    transition: color 0.2s, transform 0.2s cubic-bezier(.34, 1.56, .64, 1);
-}
-.header-actions i:hover,
-.chat-header-actions i:hover {
-    color: var(--primary);
-    transform: translateY(-2px) scale(1.15);
-}
-.chat-input-area i:hover { transform: scale(1.15); }
-
-/* Login: logo flotando y campos que se iluminan */
-.logo-container svg { animation: logoFloat 4s ease-in-out infinite; }
-@keyframes logoFloat {
-    0%, 100% { transform: translateY(0); }
-    50%      { transform: translateY(-7px); }
-}
-.login-container { border-top: 4px solid var(--primary); }
-.input-group input { transition: border-color 0.2s, box-shadow 0.25s; }
-.input-group input:focus { box-shadow: 0 0 0 4px rgba(66, 165, 245, 0.22); }
-.btn-login { box-shadow: 0 4px 12px rgba(66, 165, 245, 0.35); transition: background-color 0.3s, transform 0.15s, box-shadow 0.25s; }
-.btn-login:hover { transform: translateY(-2px); box-shadow: 0 8px 18px rgba(66, 165, 245, 0.45); }
-.btn-login:active { transform: scale(0.98); box-shadow: 0 2px 6px rgba(66, 165, 245, 0.3); }
-
-/* Cabeceras con una linea de color suave */
-.sidebar-header,
-.chat-header {
-    border-bottom: none;
-    box-shadow: 0 2px 0 0 var(--primary), 0 6px 14px rgba(66, 165, 245, 0.12);
-}
-
-/* Contactos: se deslizan al pasar el raton y la foto tiene aro */
-.contact-item { transition: background 0.2s, transform 0.2s, box-shadow 0.2s; }
-.contact-item:hover { transform: translateX(4px); box-shadow: inset 4px 0 0 var(--primary); }
-.contact-item img { border: 2px solid transparent; transition: border-color 0.25s, transform 0.25s; }
-.contact-item:hover img { border-color: var(--primary); transform: scale(1.06); }
-.contact-item.active { box-shadow: inset 4px 0 0 var(--primary); }
-
-/* "En linea": el puntito late */
-.online-indicator { animation: onlinePulse 2s ease-out infinite; }
-@keyframes onlinePulse {
-    0%   { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.55); }
-    70%  { box-shadow: 0 0 0 7px rgba(34, 197, 94, 0); }
-    100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0); }
-}
-.status-dot { animation: onlinePulse 2s ease-out infinite; }
-
-/* Contador de no leidos con latido */
-.unread-badge { animation: badgePop 0.2s ease, badgeBeat 2.4s ease-in-out 0.4s infinite; }
-@keyframes badgeBeat {
-    0%, 100% { transform: scale(1); }
-    50%      { transform: scale(1.15); }
-}
-
-/* Mensajes: aparecen con un "pop" desde su lado y tienen mas cuerpo */
-.message { border-radius: 12px; box-shadow: 0 2px 6px rgba(66, 165, 245, 0.18); }
-.message.received { border-top-left-radius: 0; animation: msgPopLeft 0.28s cubic-bezier(.34, 1.56, .64, 1); transform-origin: top left; }
-.message.sent     { border-top-right-radius: 0; animation: msgPopRight 0.28s cubic-bezier(.34, 1.56, .64, 1); transform-origin: top right; }
-@keyframes msgPopLeft  { from { opacity: 0; transform: translateX(-14px) scale(0.9); } to { opacity: 1; transform: none; } }
-@keyframes msgPopRight { from { opacity: 0; transform: translateX(14px) scale(0.9); }  to { opacity: 1; transform: none; } }
-
-/* Zona de escribir: el campo se ilumina y el avion de enviar salta */
-.input-container { transition: box-shadow 0.25s; }
-.input-container:focus-within { box-shadow: 0 0 0 3px rgba(66, 165, 245, 0.25); }
-#send-btn { transition: transform 0.2s cubic-bezier(.34, 1.56, .64, 1); }
-#send-btn:hover { transform: translateX(3px) rotate(-12deg) scale(1.2); }
-#send-btn:active { transform: scale(0.9); }
-
-/* Pantalla de bienvenida con vida */
-.welcome-message i {
-    color: var(--primary);
-    animation: logoFloat 4s ease-in-out infinite;
-    filter: drop-shadow(0 8px 14px rgba(66, 165, 245, 0.35));
-}
-.welcome-message h2 {
-    background: linear-gradient(90deg, var(--primary-dark), var(--primary));
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-    font-weight: 500;
-}
-
-/* Barras de desplazamiento finas y del color de la app */
-* { scrollbar-width: thin; scrollbar-color: var(--border-color) transparent; }
-::-webkit-scrollbar { width: 8px; height: 8px; }
-::-webkit-scrollbar-thumb { background: var(--border-color); border-radius: 8px; }
-::-webkit-scrollbar-thumb:hover { background: var(--primary); }
-
-/* Si el movil/ordenador pide menos animacion, se respeta */
-@media (prefers-reduced-motion: reduce) {
-    .logo-container svg, .welcome-message i, .online-indicator, .status-dot,
-    .unread-badge, .message { animation: none !important; }
-    .contact-item:hover, .header-actions i:hover, .chat-header-actions i:hover,
-    .header-actions .logout-icon:hover, #send-btn:hover, .btn-login:hover { transform: none; }
-}
-
-/* =========================================================
-   v3.4.14 - Aspecto "botones redondos" (segun captura de referencia)
-   ========================================================= */
-
-/* Cabecera lateral en dos filas: perfil arriba, botones redondos debajo */
-.sidebar-header {
-    height: auto;
-    flex-wrap: wrap;
-    align-items: center;
-    row-gap: 10px;
-    padding: 10px 12px 12px;
-}
-.sidebar-header .header-actions {
-    flex: 1 0 100%;
-    justify-content: flex-start;
-    gap: 8px;
-    flex-wrap: wrap;
-}
-
-/* Botones: circulos azul claro con icono azul */
-.header-actions i {
-    width: 32px;
-    height: 32px;
-    line-height: 32px;
-    text-align: center;
-    font-size: 15px;
-    border-radius: 50%;
-    color: var(--primary-dark);
-    background: rgba(66, 165, 245, 0.16);
-    box-shadow: 0 1px 3px rgba(66, 165, 245, 0.25);
-}
-.header-actions i:hover {
-    color: #fff;
-    background: var(--primary);
-    box-shadow: 0 4px 10px rgba(66, 165, 245, 0.45);
-}
-.header-actions .logout-icon { width: 32px; height: 32px; }
-
-/* El menu de sonido se abre debajo de los botones, pegado a la izquierda */
-.sound-settings-menu { left: 0; right: auto; top: 40px; }
-
-/* Buscador con borde azul y brillo al pulsar */
-.search-bar { padding: 4px 12px 12px; background: var(--bg-panel); }
-.search-input {
-    border: 2px solid var(--border-color);
-    border-radius: 10px;
-    height: 38px;
-    transition: border-color 0.2s, box-shadow 0.25s;
-}
-.search-input:focus-within {
-    border-color: var(--primary);
-    box-shadow: 0 0 0 4px rgba(66, 165, 245, 0.18);
-}
-
-/* Fondo suave del area de chat */
-.chat-messages {
-    background: linear-gradient(160deg, #f5faff 0%, #e8f2ff 100%);
-}
-[data-theme="dark"] .chat-messages { background: none; }
-
-/* Cabecera del chat: solo sombra suave (sin linea gruesa) */
-.chat-header { box-shadow: 0 4px 14px rgba(66, 165, 245, 0.14); }
-
-/* Bienvenida: escudo degradado con resplandor y rombos flotantes */
-.welcome-message {
-    position: relative;
-    background: radial-gradient(circle at 50% 46%, rgba(66, 165, 245, 0.18) 0%, rgba(66, 165, 245, 0) 48%);
-    overflow: hidden;
-}
-.welcome-message i {
-    font-size: 92px;
-    background: linear-gradient(120deg, #1e88e5 0%, #64b5f6 100%);
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-    -webkit-text-fill-color: transparent;
-    filter: drop-shadow(0 10px 22px rgba(66, 165, 245, 0.45));
-}
-.welcome-message::before,
-.welcome-message::after {
-    content: '';
-    position: absolute;
-    border-radius: 8px;
-    background: rgba(66, 165, 245, 0.16);
-    transform: rotate(45deg);
-    animation: diamondFloat 6s ease-in-out infinite;
-    pointer-events: none;
-}
-.welcome-message::before { width: 34px; height: 34px; top: 24%; right: 26%; }
-.welcome-message::after  { width: 18px; height: 18px; bottom: 26%; right: 22%; animation-delay: -3s; }
-@keyframes diamondFloat {
-    0%, 100% { transform: rotate(45deg) translateY(0); }
-    50%      { transform: rotate(45deg) translateY(-12px); }
-}
-[data-theme="dark"] .welcome-message { background: none; }
-
-@media (prefers-reduced-motion: reduce) {
-    .welcome-message::before, .welcome-message::after { animation: none !important; }
-}
-
-/* =========================================================
-   v3.4.15 - Fondos, colores, stickers, reacciones, fijado, deslizar
-   ========================================================= */
-
-/* Fondos del chat (los elige cada persona) */
-html[data-chatbg="balls"] .chat-messages { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='130' height='130'%3E%3Ctext x='14' y='46' font-size='30' opacity='.22'%3E%E2%9A%BD%3C/text%3E%3Ctext x='76' y='108' font-size='30' opacity='.22'%3E%E2%9A%BD%3C/text%3E%3C/svg%3E"); background-size: 130px 130px; background-color: var(--bg-color); }
-html[data-chatbg="stars"] .chat-messages { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='130' height='130'%3E%3Ctext x='14' y='46' font-size='30' opacity='.22'%3E%E2%AD%90%3C/text%3E%3Ctext x='76' y='108' font-size='30' opacity='.22'%3E%E2%AD%90%3C/text%3E%3C/svg%3E"); background-size: 130px 130px; background-color: var(--bg-color); }
-html[data-chatbg="clouds"] .chat-messages { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='130' height='130'%3E%3Ctext x='14' y='46' font-size='30' opacity='.22'%3E%E2%98%81%EF%B8%8F%3C/text%3E%3Ctext x='76' y='108' font-size='30' opacity='.22'%3E%E2%98%81%EF%B8%8F%3C/text%3E%3C/svg%3E"); background-size: 130px 130px; background-color: var(--bg-color); }
-html[data-chatbg="hearts"] .chat-messages { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='130' height='130'%3E%3Ctext x='14' y='46' font-size='30' opacity='.22'%3E%F0%9F%92%99%3C/text%3E%3Ctext x='76' y='108' font-size='30' opacity='.22'%3E%F0%9F%92%99%3C/text%3E%3C/svg%3E"); background-size: 130px 130px; background-color: var(--bg-color); }
-html[data-chatbg="dots"] .chat-messages {
-    background-image: radial-gradient(rgba(66, 165, 245, 0.28) 2px, transparent 2px);
-    background-size: 22px 22px;
-    background-color: var(--bg-color);
-}
-
-/* Colores de las burbujas propias */
-html[data-bubble="green"]  { --msg-out: #2e9e5b; }
-html[data-bubble="purple"] { --msg-out: #8559d6; }
-html[data-bubble="pink"]   { --msg-out: #e0568a; }
-html[data-bubble="orange"] { --msg-out: #e8832a; }
-html[data-bubble="teal"]   { --msg-out: #1f9d94; }
-
-/* Selector de fondo/color en "Tu perfil" */
-.look-settings { margin-top: 14px; text-align: left; }
-.look-title { font-size: 12px; font-weight: 600; text-transform: uppercase; color: var(--text-secondary); margin: 10px 0 6px; }
-.look-options { display: flex; flex-wrap: wrap; gap: 8px; }
-.look-options button {
-    border: 2px solid var(--border-color);
-    background: var(--bg-panel);
-    color: var(--text-primary);
-    border-radius: 10px;
-    min-width: 42px;
-    height: 36px;
-    padding: 0 8px;
-    font-size: 16px;
-    cursor: pointer;
-    transition: transform 0.15s, border-color 0.15s, box-shadow 0.15s;
-}
-.look-options button:hover { transform: translateY(-2px); }
-.look-options button.selected { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(66, 165, 245, 0.28); }
-.look-options .look-bubble-btn { width: 36px; min-width: 36px; padding: 0; border-radius: 50%; border-color: transparent; }
-.look-options .look-bubble-btn.selected { border-color: var(--text-primary); }
-.look-note { font-size: 12px; color: var(--text-secondary); margin-top: 8px; }
-
-/* Panel de emojis y stickers */
-.emoji-picker.emoji-panel {
-    display: block;
-    width: 310px;
-    max-height: none;
-    padding: 8px;
-    overflow: visible;
-}
-.emoji-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border-color); padding-bottom: 6px; margin-bottom: 6px; }
-.emoji-tabs button {
-    flex: 1;
-    border: none;
-    background: transparent;
-    border-radius: 8px;
-    font-size: 20px;
-    padding: 4px 0;
-    cursor: pointer;
-    transition: background 0.2s, transform 0.15s;
-}
-.emoji-tabs button:hover { transform: scale(1.12); }
-.emoji-tabs button.active { background: rgba(66, 165, 245, 0.2); }
-.emoji-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; max-height: 190px; overflow-y: auto; }
-.emoji-grid.stickers { grid-template-columns: repeat(4, 1fr); gap: 8px; }
-.sticker-item { font-size: 38px; text-align: center; cursor: pointer; border-radius: 10px; padding: 2px; transition: transform 0.15s, background 0.2s; }
-.sticker-item:hover { transform: scale(1.18) rotate(-4deg); background: rgba(66, 165, 245, 0.15); }
-
-/* Stickers y emojis grandes en el chat */
-.message.sticker-msg {
-    background: transparent !important;
-    border: none;
-    box-shadow: none;
-    padding: 2px 6px;
-    color: var(--text-secondary);
-}
-.message.sticker-msg::before { display: none; }
-.sticker-big { display: block; font-size: 64px; line-height: 1.1; text-align: center; animation: stickerIn 0.4s cubic-bezier(.34, 1.56, .64, 1); }
-@keyframes stickerIn { from { transform: scale(0.3) rotate(-15deg); opacity: 0; } to { transform: none; opacity: 1; } }
-.message.sticker-msg .time { color: var(--text-secondary); float: none; display: block; text-align: right; margin: 0; }
-.message.emoji-only { font-size: 34px; line-height: 1.2; }
-.message.emoji-only .time { font-size: 11px; }
-
-/* Animación de reacciones */
-.message-reactions .react-pop { animation: reactPop 0.5s cubic-bezier(.34, 1.56, .64, 1); }
-@keyframes reactPop { 0% { transform: scale(0.2); } 60% { transform: scale(1.5); } 100% { transform: scale(1); } }
-.reaction-burst { position: absolute; bottom: 4px; left: 50%; width: 0; height: 0; pointer-events: none; z-index: 20; }
-.reaction-burst span {
-    position: absolute;
-    font-size: 20px;
-    opacity: 0;
-    animation: burstUp 1.1s ease-out forwards;
-}
-@keyframes burstUp {
-    0%   { transform: translate(0, 0) scale(0.4); opacity: 0; }
-    15%  { opacity: 1; }
-    100% { transform: translate(var(--dx), var(--dy)) scale(1.3); opacity: 0; }
-}
-.reaction-picker .picker-action { border-left: 1px solid var(--border-color); padding-left: 6px; margin-left: 2px; }
-
-/* Mensaje fijado */
-.pinned-bar {
-    align-items: center;
-    gap: 10px;
-    padding: 8px 14px;
-    background: var(--bg-panel);
-    border-bottom: 1px solid var(--border-color);
-    border-left: 4px solid var(--primary);
-    color: var(--text-primary);
-    font-size: 13px;
-    z-index: 2;
-}
-.pinned-bar > i.fa-thumbtack { color: var(--primary); transform: rotate(-20deg); }
-.pinned-bar .pinned-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
-.pinned-bar #pinned-unpin { cursor: pointer; color: var(--text-secondary); }
-.pinned-bar #pinned-unpin:hover { color: var(--error); }
-.message.flash-msg { animation: flashMsg 1.4s ease; }
-@keyframes flashMsg { 0%, 100% { box-shadow: 0 2px 6px rgba(66, 165, 245, 0.18); } 30%, 70% { box-shadow: 0 0 0 5px rgba(66, 165, 245, 0.55); } }
-
-/* Deslizar para responder */
-.message { touch-action: pan-y; }
-.message.swipe-release { transition: transform 0.25s cubic-bezier(.34, 1.56, .64, 1); }
-.swipe-reply-hint {
-    position: absolute;
-    left: -34px;
-    top: 50%;
-    width: 28px;
-    height: 28px;
-    margin-top: -14px;
-    border-radius: 50%;
-    background: var(--primary);
-    color: #fff;
-    font-size: 13px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    opacity: 0;
-    pointer-events: none;
-}
-
-@media (prefers-reduced-motion: reduce) {
-    .reaction-burst span, .message-reactions .react-pop, .sticker-big, .message.flash-msg { animation: none !important; }
-}
-
-
-/* =========================================================
-   v3.4.16 - Pestañas del panel, actividad, control parental,
-   encuestas, reenviar, confeti, tamaño de letra, sin conexión
-   ========================================================= */
-
-/* Pestañas del panel (estilo navegador) */
-.admin-tabs {
-    display: flex;
-    gap: 4px;
-    padding: 10px 16px 0;
-    background: var(--bg-color);
-    border-bottom: 1px solid var(--border-color);
-}
-.admin-tabs button {
-    border: 1px solid var(--border-color);
-    border-bottom: none;
-    background: var(--bg-hover);
-    color: var(--text-secondary);
-    padding: 9px 18px;
-    border-radius: 10px 10px 0 0;
-    font-size: 14px;
-    font-weight: 600;
-    cursor: pointer;
-    margin-bottom: -1px;
-    transition: background 0.2s, color 0.2s;
-}
-.admin-tabs button:hover { color: var(--text-primary); }
-.admin-tabs button.active {
-    background: var(--bg-panel);
-    color: var(--primary-dark);
-    border-bottom: 1px solid var(--bg-panel);
-}
-
-/* Lista de actividad */
-.activity-loading { padding: 30px; text-align: center; color: var(--text-secondary); }
-.activity-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 12px; }
-.activity-head-title { font-size: 18px; font-weight: 700; color: var(--primary-dark); }
-.activity-head-date { color: var(--text-secondary); font-size: 14px; }
-.activity-list { display: flex; flex-direction: column; gap: 8px; }
-.activity-row {
-    display: flex; justify-content: space-between; align-items: center;
-    background: var(--bg-color); border: 1px solid var(--border-color); border-radius: 10px;
-    padding: 10px 14px; cursor: pointer; transition: transform 0.15s, box-shadow 0.15s, border-color 0.15s;
-}
-.activity-row:hover, .activity-row:focus-visible { transform: translateX(4px); border-color: var(--primary); box-shadow: 0 3px 10px rgba(66, 165, 245, 0.2); outline: none; }
-.activity-name { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.activity-avatar { width: 36px; height: 36px; border-radius: 50%; object-fit: cover; flex-shrink: 0; }
-.activity-name-text { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.activity-time { font-weight: 700; color: var(--primary-dark); white-space: nowrap; margin-left: 12px; }
-
-/* Detalle de un usuario */
-.activity-back { border: none; background: transparent; color: var(--primary-dark); font-size: 14px; font-weight: 600; cursor: pointer; padding: 4px 0 12px; }
-.activity-back:hover { text-decoration: underline; }
-.activity-card { background: var(--bg-color); border: 1px solid var(--border-color); border-radius: 12px; padding: 20px; }
-.activity-username { font-size: 24px; margin-bottom: 14px; color: var(--text-primary); }
-.activity-days { margin-top: 18px; display: flex; flex-direction: column; }
-.activity-day-row { display: flex; justify-content: space-between; padding: 10px 4px; border-bottom: 1px solid var(--border-color); font-size: 15px; }
-.activity-day-row small { color: var(--text-secondary); }
-.activity-day-time { font-weight: 700; color: var(--primary-dark); }
-.activity-day-row.over .activity-day-time { color: var(--error); }
-
-/* Control parental (panel del SuperAdmin) */
-.parental-section { display: flex; flex-direction: column; gap: 10px; padding: 14px; background: var(--bg-panel); border: 1px solid var(--border-color); border-radius: 12px; }
-.parental-section input { padding: 10px 12px; border: 1px solid var(--border-color); border-radius: 8px; background: var(--input-bg); color: var(--text-primary); font-size: 15px; }
-.parental-btn { width: 100%; }
-.parental-title { font-size: 16px; color: var(--primary-dark); }
-.parental-help, .parental-used { font-size: 13px; color: var(--text-secondary); }
-.parental-msg { font-size: 13px; color: var(--error); min-height: 0; }
-.parental-active { font-weight: 700; color: #16a34a; }
-.parental-days { display: flex; gap: 6px; }
-.parental-day {
-    flex: 1; height: 36px; border-radius: 50%; max-width: 44px; border: 2px solid var(--border-color);
-    background: var(--bg-panel); color: var(--text-secondary); font-weight: 700; cursor: pointer; transition: transform 0.15s;
-}
-.parental-day:hover { transform: translateY(-2px); }
-.parental-day.selected { background: var(--primary); border-color: var(--primary); color: #fff; }
-.parental-big { font-size: 34px; font-weight: 800; color: var(--primary-dark); text-align: center; padding: 6px 0; line-height: 1.15; }
-.parental-slider { width: 100%; accent-color: var(--primary); padding: 0 !important; }
-.parental-scale { display: flex; justify-content: space-between; font-size: 11px; color: var(--text-secondary); margin-top: -6px; }
-.parental-inline { display: flex; gap: 8px; align-items: center; }
-.parental-inline input { flex: 1; min-width: 0; }
-.parental-to { color: var(--text-secondary); }
-.parental-remove {
-    border: none; background: #dc2626; color: #fff; padding: 12px; border-radius: 8px; font-size: 15px; font-weight: 700;
-    cursor: pointer; width: 100%; transition: background 0.2s, transform 0.1s;
-}
-.parental-inline .parental-remove { width: auto; padding: 10px 16px; }
-.parental-remove:hover { background: #b91c1c; }
-.parental-remove:active { transform: scale(0.98); }
-.parental-remove:disabled { opacity: 0.6; cursor: default; }
-
-/* Pantalla de bloqueo del niño */
-#parental-lock {
-    position: fixed; inset: 0; z-index: 100000; display: none; align-items: center; justify-content: center;
-    background: linear-gradient(160deg, #1e3a8a, #0f172a); padding: 20px;
-}
-.parental-lock-card {
-    background: var(--bg-panel); color: var(--text-primary); border-radius: 20px; padding: 36px 28px;
-    max-width: 420px; width: 100%; text-align: center; display: flex; flex-direction: column; gap: 14px;
-    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
-}
-.parental-lock-card .pl-icon { font-size: 64px; }
-.parental-lock-card .pl-title { font-size: 24px; }
-.parental-lock-card .pl-text { color: var(--text-secondary); font-size: 16px; line-height: 1.5; }
-
-/* Avisos */
-#app-toast {
-    position: fixed; left: 50%; bottom: 90px; transform: translate(-50%, 20px); background: #0f172a; color: #fff;
-    padding: 12px 20px; border-radius: 24px; font-size: 14px; z-index: 99999; opacity: 0; pointer-events: none;
-    transition: opacity 0.3s, transform 0.3s; max-width: 90vw; text-align: center; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
-}
-#app-toast.show { opacity: 1; transform: translate(-50%, 0); }
-#offline-banner {
-    display: none; position: fixed; top: 0; left: 0; right: 0; z-index: 99998; text-align: center; padding: 8px 12px;
-    font-size: 14px; font-weight: 600; color: #fff;
-}
-#offline-banner.offline { background: #dc2626; }
-#offline-banner.online { background: #16a34a; }
-
-/* Encuestas */
-#poll-btn { color: #aebac1; }
-.poll-box { min-width: 220px; display: flex; flex-direction: column; gap: 6px; }
-.poll-q { font-weight: 700; font-size: 15px; margin-bottom: 4px; }
-.poll-opts { display: flex; flex-direction: column; gap: 6px; }
-.poll-opt {
-    position: relative; overflow: hidden; display: flex; justify-content: space-between; align-items: center; gap: 10px;
-    border: 2px solid rgba(66, 165, 245, 0.35); background: rgba(255, 255, 255, 0.92); color: #1a2a3a;
-    border-radius: 10px; padding: 8px 10px; font-size: 14px; cursor: pointer; text-align: left;
-}
-.poll-opt.mine { border-color: var(--primary-dark); font-weight: 700; }
-.poll-bar { position: absolute; left: 0; top: 0; bottom: 0; background: rgba(66, 165, 245, 0.28); transition: width 0.4s; }
-.poll-label, .poll-count { position: relative; }
-.poll-count { font-size: 12px; color: #4b647c; white-space: nowrap; }
-.poll-total { font-size: 11px; opacity: 0.8; }
-.poll-error { color: var(--error); font-size: 13px; min-height: 18px; }
-#poll-modal .modal-body { display: flex; flex-direction: column; gap: 10px; }
-#poll-modal .modal-body input { padding: 11px 12px; border: 1px solid var(--border-color); border-radius: 8px; background: var(--input-bg); color: var(--text-primary); font-size: 15px; }
-
-/* Reenviar */
-.fwd-tag { font-size: 11px; opacity: 0.75; margin-bottom: 3px; font-style: italic; }
-#forward-modal .modal-body { display: flex; flex-direction: column; gap: 10px; }
-#forward-search { padding: 10px 12px; border: 1px solid var(--border-color); border-radius: 8px; background: var(--input-bg); color: var(--text-primary); font-size: 15px; }
-#forward-list { display: flex; flex-direction: column; gap: 6px; overflow-y: auto; max-height: 50vh; }
-.forward-item { display: flex; align-items: center; gap: 12px; padding: 8px 10px; border-radius: 10px; cursor: pointer; transition: background 0.15s; }
-.forward-item:hover { background: var(--bg-hover); }
-.forward-item img { width: 38px; height: 38px; border-radius: 50%; object-fit: cover; }
-.forward-name { flex: 1; font-weight: 600; }
-.forward-tag { font-size: 11px; background: rgba(99, 102, 241, 0.15); color: #6366f1; padding: 2px 8px; border-radius: 10px; }
-.forward-empty { text-align: center; color: var(--text-secondary); padding: 20px; }
-
-/* Confeti */
-#confetti-layer { position: fixed; inset: 0; pointer-events: none; overflow: hidden; z-index: 99997; }
-.confetti-piece { position: absolute; top: -14px; width: 9px; height: 15px; border-radius: 2px; opacity: 0; animation: confettiFall linear forwards; }
-@keyframes confettiFall {
-    0%   { opacity: 1; transform: translate(0, 0) rotate(0deg); }
-    100% { opacity: 0.9; transform: translate(var(--drift), 105vh) rotate(720deg); }
-}
-
-/* Tamaño de letra */
-html[data-fontsize="small"] .message { font-size: 12.5px; line-height: 17px; }
-html[data-fontsize="large"] .message { font-size: 17.5px; line-height: 24px; }
-html[data-fontsize="small"] .input-container textarea { font-size: 13px; }
-html[data-fontsize="large"] .input-container textarea { font-size: 17px; }
-html[data-fontsize] .message.emoji-only { font-size: 34px; line-height: 1.2; }
-.look-options .look-size-btn { font-weight: 700; }
-
-@media (max-width: 768px) {
-    .parental-big { font-size: 28px; }
-    .admin-tabs button { padding: 9px 12px; }
-}
-@media (prefers-reduced-motion: reduce) {
-    .confetti-piece { animation: none !important; display: none; }
-}
-
-/* v3.4.17: avisos de conexión en la pestaña Actividad */
-.activity-error { padding: 16px; color: var(--error); line-height: 1.5; background: rgba(220, 38, 38, 0.08); border-radius: 10px; margin-bottom: 14px; }
-.activity-warning { padding: 10px 14px; font-size: 13px; line-height: 1.4; color: #92400e; background: #fef3c7; border-radius: 10px; margin-bottom: 12px; }
-
-/* v3.4.18: solicitar más tiempo, aviso de 15 minutos y avisos del SuperAdmin */
-.parental-lock-card .time-request-btn.sent,
-#time-warning .time-request-btn.sent { background: #16a34a; color: #fff; opacity: 1; cursor: default; }
-.parental-lock-card .time-request-btn:disabled:not(.sent) { opacity: 0.7; }
-
-#time-warning {
-    position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 99990; display: none;
-    flex-direction: column; align-items: center; gap: 10px; padding: 18px 22px 16px; width: min(92vw, 360px);
-    background: var(--bg-panel); color: var(--text-primary); border: 2px solid #f59e0b; border-radius: 18px;
-    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45); text-align: center;
-}
-#time-warning .tw-text { font-size: 17px; font-weight: 700; }
-#time-warning .tw-request { width: 100%; padding: 12px; }
-#time-warning .tw-close {
-    position: absolute; top: 6px; right: 8px; background: none; border: none; color: var(--text-secondary);
-    font-size: 16px; cursor: pointer; padding: 4px 8px;
-}
-
-#time-requests {
-    position: fixed; top: 12px; right: 12px; z-index: 99989; display: none; flex-direction: column; gap: 8px;
-    width: min(92vw, 340px);
-}
-.time-request-item {
-    display: flex; align-items: center; gap: 10px; padding: 12px 14px; cursor: pointer;
-    background: var(--bg-panel); color: var(--text-primary); border-left: 5px solid #f59e0b; border-radius: 12px;
-    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.4); animation: trPop 0.3s ease;
-}
-.time-request-item:hover { filter: brightness(1.08); }
-.time-request-item .tr-body { flex: 1; min-width: 0; }
-.time-request-item .tr-line { font-size: 14px; line-height: 1.35; }
-.time-request-item .tr-hint { font-size: 12px; color: var(--text-secondary); margin-top: 2px; }
-.time-request-item .tr-dismiss {
-    background: none; border: none; color: var(--text-secondary); font-size: 16px; cursor: pointer; padding: 6px 8px;
-}
-@keyframes trPop { from { opacity: 0; transform: translateY(-10px); } to { opacity: 1; transform: none; } }
-
-.activity-request {
-    margin-left: 8px; font-size: 12px; font-weight: 700; color: #b45309; background: #fef3c7;
-    border-radius: 10px; padding: 2px 8px; white-space: nowrap;
-}
-.activity-request-note {
-    background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; border-radius: 10px; padding: 10px 12px;
-    font-size: 14px; margin-bottom: 12px; line-height: 1.4;
-}
-
-/* ═══════════════════════════════════════════════════════════════════════════
-   v3.4.19 — DISEÑO ADAPTABLE (móvil, tablet y ordenador)
-   Este bloque va AL FINAL a propósito: las reglas para móvil que había más arriba
-   quedaban anuladas por las reglas normales que venían después.
-   ═══════════════════════════════════════════════════════════════════════════ */
-
-/* ── Todos los tamaños: nada se sale de su caja ── */
-.app-container, .main-chat, .chat-messages, .sidebar { min-width: 0; }
-.message { overflow-wrap: anywhere; word-break: break-word; }
-.message a { overflow-wrap: anywhere; word-break: break-all; }
-.chat-header-info { min-width: 0; flex: 1 1 auto; }
-.chat-header-text { min-width: 0; }
-.chat-header-text h2,
-.chat-header-text .status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chat-header-actions { flex-shrink: 0; }
-.user-profile { min-width: 0; }
-#current-user-name { min-width: 0; overflow-wrap: anywhere; }
-#current-user-name .role-badge { white-space: nowrap; }
-#password-container, #password-container input { width: 100%; }
-.contact-info { min-width: 0; }
-.contact-name { overflow-wrap: anywhere; }
-img, video, canvas { max-width: 100%; }
-.modal-content { max-height: 92vh; max-height: 92dvh; }
-
-/* ── Tablet y portátil pequeño ── */
-@media (min-width: 769px) and (max-width: 1024px) {
-    .sidebar { width: 36%; min-width: 270px; }
-    .app-container { height: 100vh; height: 100dvh; }
-    .message { max-width: 75%; }
-}
-
-/* ── Móvil (≤ 768 px) ── */
-@media (max-width: 768px) {
-    .app-container {
-        width: 100%; max-width: 100%;
-        height: 100vh; height: 100dvh;
-        border-radius: 0; box-shadow: none;
+function setupMessagesListener() {
+    // IMPORTANT: Firestore rules restrict message reads to: sender, receiver, or group member.
+    // A single global query (orderBy only) would be rejected with permission-denied as soon as
+    // it hits any message that isn't ours. So we run THREE separate queries (sent / received /
+    // group messages) and merge them client-side. No orderBy is used (avoids needing composite
+    // indexes) — sorting happens locally instead.
+    const uid = auth.currentUser.uid;
+    let sentMsgs = {};
+    let receivedMsgs = {};
+    let groupMsgs = {};
+    let groupUnsubs = [];
+
+    function handleNewMessage(msg, msgTime, isNew) {
+        // v3.4.20: un mensaje programado de otra persona no suena ni avisa hasta su hora
+        if (typeof msg.scheduledFor === 'number' && msg.scheduledFor > Date.now() && msg.senderId !== uid) return;
+        // Detect Incoming Call
+        if (msg.type === 'call' && msg.receiverId === uid) {
+            const thirtySecondsAgo = Date.now() - 30000;
+            if (msgTime > thirtySecondsAgo && isNew) {
+                handleIncomingCall(msg);
+            }
+        }
+
+        // Browser notification for new messages (not from self, not calls)
+        if (isNew && msg.senderId !== uid && msg.type !== 'call') {
+            const isDirectToMe = msg.receiverId === uid;
+            const isGroupWithMe = msg.groupId && allGroups.some(g => g.uid === msg.groupId);
+
+            if (isDirectToMe || isGroupWithMe) {
+                playNotificationSound();
+                const chatIsOpen = activeChatUser && (
+                    activeChatUser.uid === msg.senderId ||
+                    (activeChatUser.isGroup && activeChatUser.uid === msg.groupId)
+                );
+
+                if (chatIsOpen && document.visibilityState === 'visible') {
+                    readMessageIds.add(msg.id);
+                    db.collection("messages").doc(msg.id).update({
+                        readBy: firebase.firestore.FieldValue.arrayUnion(uid)
+                    });
+                } else {
+                    sendBrowserNotification(msg);
+                }
+            }
+        }
     }
 
-    /* Lista de chats a pantalla completa */
-    .app-container .sidebar {
-        width: 100%; min-width: 0; max-width: 100%;
-        height: 100%;
-        border-right: none;
-        padding-top: env(safe-area-inset-top);
-        padding-bottom: env(safe-area-inset-bottom);
-        padding-left: env(safe-area-inset-left);
-        padding-right: env(safe-area-inset-right);
+    let pendingScheduled = [];
+    function mergeAndRender() {
+        const everything = Object.values({ ...sentMsgs, ...receivedMsgs, ...groupMsgs });
+        const nowMs = Date.now();
+        const isSched = (m) => typeof m.scheduledFor === 'number';
+        // v3.4.20: los mensajes programados de otros no se ven hasta su hora (y si se cancelan, nunca)
+        const merged = everything.filter(m => !(isSched(m) && m.senderId !== uid && (m.scheduledFor > nowMs || m.isDeleted)));
+        pendingScheduled = everything.filter(m => isSched(m) && m.scheduledFor > nowMs && !m.isDeleted);
+        merged.sort((a, b) => {
+            const ta = a.timestamp && typeof a.timestamp.toMillis === 'function' ? a.timestamp.toMillis() : 0;
+            const tb = b.timestamp && typeof b.timestamp.toMillis === 'function' ? b.timestamp.toMillis() : 0;
+            return ta - tb;
+        });
+        allMessages = merged;
+        markDelivered();
+
+        allMessages.forEach(msg => {
+            if (msg.readBy && msg.readBy.includes(uid)) {
+                readMessageIds.add(msg.id);
+            }
+        });
+
+        renderContacts();
+        if (activeChatUser) renderMessages();
     }
-    .app-container .main-chat { width: 100%; }
-    .app-container:not(.show-chat) .main-chat { display: none; }
-    .app-container.show-chat .sidebar { display: none; }
-    #btn-back-sidebar { display: block !important; }
 
-    .sidebar-header { padding: 10px 12px 12px; }
+    function processSnapshot(snapshot, bucket) {
+        snapshot.docChanges().forEach(change => {
+            const msg = { id: change.doc.id, ...change.doc.data() };
+            if (change.type === 'removed') {
+                delete bucket[msg.id];
+                return;
+            }
+            bucket[msg.id] = msg;
 
-    /* Cabecera del chat: se adapta y los nombres largos se recortan con "…" */
-    .chat-header {
-        height: auto; min-height: 56px;
-        padding: 8px 10px;
-        gap: 8px;
+            if (change.type === 'added') {
+                const msgTime = msg.timestamp ? msg.timestamp.toMillis() : Date.now();
+                const isNew = msgTime > listenerStartTime;
+                handleNewMessage(msg, msgTime, isNew);
+            }
+        });
+        mergeAndRender();
     }
-    .chat-header-info { gap: 10px; }
-    .chat-header-info img { width: 36px; height: 36px; flex-shrink: 0; }
-    .chat-header-actions { gap: 4px; font-size: 18px; }
-    .chat-header-actions i { padding: 8px 8px; }
 
-    /* Mensajes y barra de escribir */
-    .chat-messages { padding: 12px 10px; }
-    .message { max-width: 86%; }
-    .chat-input-area { gap: 8px; padding: 8px 10px; padding-bottom: calc(8px + env(safe-area-inset-bottom)); min-height: 56px; }
-    .chat-input-area i { padding: 6px; }
-    .input-container { min-width: 0; }
-    /* 16 px evita que iPhone haga zoom al tocar un campo */
-    input:not([type=range]):not([type=checkbox]):not([type=radio]):not([type=color]),
-    select, textarea { font-size: 16px !important; }
+    // Query 1: messages I sent
+    const unsubSent = db.collection("messages")
+        .where("senderId", "==", uid)
+        .onSnapshot(snap => processSnapshot(snap, sentMsgs),
+            err => console.error("Error en listener (enviados):", err));
 
-    /* Ventanas emergentes: casi a pantalla completa y con scroll */
-    .modal { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
-    .modal-content { width: 96%; max-width: 96%; height: auto; max-height: 94vh; max-height: 94dvh; padding: 0; border-radius: 14px; }
-    #admin-modal .modal-content, #directory-modal .modal-content, #group-modal .modal-content { height: 94vh; height: 94dvh; }
-    .modal-header { padding: 14px 16px; gap: 10px; }
-    .modal-header h2, .modal-header h3 { font-size: 18px; min-width: 0; overflow-wrap: anywhere; }
-    .modal-header i { padding: 6px; flex-shrink: 0; }
-    .modal-body { padding: 14px; min-height: 0; -webkit-overflow-scrolling: touch; }
-    .admin-card { padding: 14px; }
-    .admin-tabs { overflow-x: auto; flex-wrap: nowrap; -webkit-overflow-scrolling: touch; }
-    .admin-tabs button { white-space: nowrap; flex-shrink: 0; }
-    .call-modal-content { height: 96vh; height: 96dvh; max-height: 96dvh; border-radius: 14px; }
-    .call-modal-header { padding: 10px 14px; }
+    // Query 2: messages sent to me directly
+    const unsubReceived = db.collection("messages")
+        .where("receiverId", "==", uid)
+        .onSnapshot(snap => processSnapshot(snap, receivedMsgs),
+            err => console.error("Error en listener (recibidos):", err));
 
-    /* Pantalla de entrada */
-    #login-screen.active { align-items: flex-start; overflow-y: auto; padding: 16px 12px; }
-    #login-screen .login-container { margin: auto; padding: 28px 22px; gap: 22px; }
+    // Query 3: group messages — re-subscribed whenever the group list changes
+    function resubscribeGroupMessages() {
+        groupUnsubs.forEach(u => u());
+        groupUnsubs = [];
+        groupMsgs = {};
 
-    /* Avisos del control parental */
-    #parental-lock { overflow-y: auto; align-items: flex-start; padding: 16px 12px; }
-    .parental-lock-card { margin: auto; padding: 28px 20px; }
-    .parental-lock-card .pl-icon { font-size: 52px; }
-    .parental-lock-card .pl-title { font-size: 21px; }
-    #time-warning { bottom: calc(14px + env(safe-area-inset-bottom)); width: 94vw; }
-    #time-requests { top: calc(8px + env(safe-area-inset-top)); right: 3vw; left: 3vw; width: auto; }
-    #app-toast { bottom: calc(80px + env(safe-area-inset-bottom)); }
-    .parental-days { gap: 6px; }
-    .parental-inline { flex-wrap: wrap; }
-}
+        const myGroupIds = allGroups.map(g => g.uid);
+        if (myGroupIds.length === 0) {
+            mergeAndRender();
+            return;
+        }
+        // Una consulta por grupo con "==": así las reglas de Firestore pueden comprobar que eres miembro
+        // de ESE grupo (con "in" no pueden demostrarlo y rechazarían la consulta entera).
+        myGroupIds.forEach(gid => {
+            const unsub = db.collection("messages")
+                .where("groupId", "==", gid)
+                .onSnapshot(snap => processSnapshot(snap, groupMsgs),
+                    err => console.error("Error en listener (grupo " + gid + "):", err));
+            groupUnsubs.push(unsub);
+        });
+    }
+    resubscribeGroupMessages();
 
-/* ── Móviles muy estrechos (≤ 360 px) ── */
-@media (max-width: 360px) {
-    .sidebar-header .header-actions { gap: 6px; }
-    .header-actions i { width: 30px; height: 30px; line-height: 30px; font-size: 14px; }
-    .chat-header-actions { gap: 2px; font-size: 16px; }
-    .chat-header-actions i { padding: 8px 5px; }
-    .chat-header-info img { width: 32px; height: 32px; }
-    .message { max-width: 90%; }
-    .contact-name { font-size: 16px; }
-    .modal-content { width: 98%; max-width: 98%; }
-    #login-screen .login-container { padding: 22px 16px; }
-    .parental-day { width: 34px; height: 34px; }
+    // Expose so group creation/joins can refresh the group message subscriptions
+    window._resubscribeGroupMessages = resubscribeGroupMessages;
+
+    const schedTimer = setInterval(() => {
+        const nowMs = Date.now();
+        const due = pendingScheduled.filter(m => m.scheduledFor <= nowMs);
+        if (!due.length) return;
+        due.forEach(m => { if (m.senderId !== uid) handleNewMessage(m, m.scheduledFor, m.scheduledFor > listenerStartTime); });
+        mergeAndRender();
+    }, 5000);
+
+    unsubscribeMessages = () => {
+        clearInterval(schedTimer);
+        unsubSent();
+        unsubReceived();
+        groupUnsubs.forEach(u => u());
+    };
 }
 
-/* ── Móvil o tablet en horizontal (poca altura) ── */
-@media (max-height: 520px) {
-    .sidebar-header { padding: 6px 12px 8px; row-gap: 6px; }
-    .user-profile img { width: 32px; height: 32px; }
-    .chat-header { min-height: 46px; height: auto; padding: 6px 12px; }
-    .chat-header-info img { width: 32px; height: 32px; }
-    .chat-input-area { min-height: 48px; padding: 6px 12px; }
-    .chat-messages { padding: 10px; }
-    .modal-content { max-height: 96vh; max-height: 96dvh; }
-    #admin-modal .modal-content, #directory-modal .modal-content, #group-modal .modal-content { height: 96vh; height: 96dvh; }
-    .modal-header { padding: 8px 14px; }
-    #login-screen.active { align-items: flex-start; overflow-y: auto; padding: 10px; }
-    #login-screen .login-container { margin: auto; padding: 18px 22px; gap: 12px; }
-    .logo-container i { font-size: 36px; margin-bottom: 0; }
-    #parental-lock { overflow-y: auto; align-items: flex-start; }
-    .parental-lock-card { margin: auto; padding: 16px 20px; gap: 8px; }
-    .parental-lock-card .pl-icon { font-size: 36px; }
-    #time-warning { bottom: 8px; padding: 12px 16px; gap: 6px; }
+// --- Browser Notifications ---
+function requestNotificationPermission() {
+    if ('Notification' in window && Notification.permission === 'default') {
+        Notification.requestPermission();
+    }
 }
 
-/* Las notificaciones de "pide más tiempo" no tapan el panel de administración cuando está abierto */
-body:has(#admin-modal.active) #time-requests { display: none !important; }
+function sendBrowserNotification(msg) {
+    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+    if (document.visibilityState === 'visible') return; // Only when tab is hidden
 
-/* ═══ v3.4.20: borradores, programados, juegos, cumpleaños y Navidad ═══ */
+    const sender = allUsers.find(u => u.uid === msg.senderId);
+    const senderName = sender ? getDisplayName(sender) : 'Alguien';
 
-/* Menú "+" */
-#plus-btn { font-size: 22px; color: #aebac1; cursor: pointer; }
-#plus-btn:hover { color: var(--primary); }
-.plus-menu {
-    display: none; position: absolute; left: 10px; bottom: calc(100% + 6px); z-index: 30;
-    background: var(--bg-panel); border: 1px solid var(--border-color); border-radius: 14px;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25); padding: 6px; min-width: 220px; flex-direction: column; gap: 2px;
-}
-.plus-menu.active { display: flex; }
-.plus-menu button {
-    background: none; border: none; text-align: left; padding: 12px 14px; font-size: 15px; border-radius: 10px;
-    cursor: pointer; color: var(--text-primary); font-family: inherit;
-}
-.plus-menu button:hover, .plus-menu button:active { background: var(--bg-color); }
+    let body = msg.text;
+    if (msg.type === 'image') body = '📷 Imagen';
+    if (msg.type === 'file') body = '📎 Archivo';
 
-/* Borradores */
-.draft-tag { color: #dc2626; font-weight: 600; }
+    const notification = new Notification(`💬 ${senderName} te ha escrito`, {
+        body: body,
+        icon: getAvatarUrl(sender || { name: senderName }, '00a884', 64),
+        badge: `https://ui-avatars.com/api/?name=SEK&background=00a884&color=fff&size=32`,
+        tag: msg.senderId // Agrupa notificaciones del mismo usuario
+    });
 
-/* Mensajes programados */
-.sched-tag {
-    display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; margin-bottom: 4px;
-    padding: 4px 8px; border-radius: 8px; background: rgba(255, 255, 255, 0.25); font-weight: 600;
-}
-.sched-cancel {
-    background: rgba(0, 0, 0, 0.25); color: #fff; border: none; border-radius: 10px; padding: 2px 10px;
-    font-size: 12px; cursor: pointer; font-family: inherit;
-}
-.schedule-preview {
-    background: var(--bg-color); border-left: 4px solid var(--primary); border-radius: 8px; padding: 10px 12px;
-    margin-bottom: 12px; font-size: 14px; overflow-wrap: anywhere; white-space: pre-wrap;
-}
-.schedule-options { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
-.schedule-chip {
-    background: var(--bg-color); border: 2px solid var(--border-color); color: var(--text-primary);
-    padding: 11px 14px; border-radius: 12px; font-size: 15px; cursor: pointer; text-align: left; font-family: inherit;
-}
-.schedule-chip.selected { border-color: var(--primary); background: rgba(66, 165, 245, 0.15); font-weight: 600; }
-#schedule-custom { width: 100%; padding: 10px; border-radius: 10px; border: 1px solid var(--border-color); background: var(--bg-panel); color: var(--text-primary); }
-.schedule-label { font-size: 13px; color: var(--text-secondary); margin: 6px 0; display: block; }
-.schedule-msg { color: #dc2626; font-size: 13px; min-height: 18px; margin: 8px 0; }
+    notification.onclick = () => {
+        window.focus();
+        notification.close();
+        if (sender) openChatWith(sender);
+    };
 
-/* Juegos */
-.game-choices { display: flex; flex-direction: column; gap: 10px; }
-.game-choice {
-    display: flex; align-items: center; gap: 14px; padding: 16px; border-radius: 14px; font-size: 17px; font-weight: 600;
-    background: var(--bg-color); border: 2px solid var(--border-color); color: var(--text-primary); cursor: pointer; font-family: inherit;
-    text-align: left;
+    // Auto-cerrar a los 5 segundos
+    setTimeout(() => notification.close(), 5000);
 }
-.game-choice:hover, .game-choice:active { border-color: var(--primary); }
-.game-choice .gc-icon { font-size: 30px; }
-.game-box { min-width: 210px; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 4px 2px; }
-.game-title { font-weight: 700; font-size: 15px; }
-.game-players { font-size: 12px; opacity: 0.85; text-align: center; }
-.game-status { font-size: 14px; font-weight: 600; text-align: center; }
-.ttt-grid { display: grid; grid-template-columns: repeat(3, 52px); gap: 6px; }
-.ttt-cell {
-    width: 52px; height: 52px; border-radius: 10px; border: none; font-size: 28px; font-weight: 800; cursor: pointer;
-    background: rgba(255, 255, 255, 0.92); color: #1e293b; display: flex; align-items: center; justify-content: center; font-family: inherit;
-}
-.ttt-cell.x { color: #2563eb; }
-.ttt-cell.o { color: #dc2626; }
-.ttt-cell:disabled { cursor: default; }
-.ttt-cell:not(:disabled):hover { background: #fff; transform: scale(1.06); }
-.rps-choices, .rps-reveal { display: flex; gap: 10px; justify-content: center; }
-.rps-btn { width: 56px; height: 56px; border-radius: 14px; border: none; background: rgba(255, 255, 255, 0.92); font-size: 30px; cursor: pointer; }
-.rps-btn:hover { transform: scale(1.08); background: #fff; }
-.rps-side { text-align: center; }
-.rps-icon { font-size: 44px; line-height: 1.1; }
-.rps-who { font-size: 12px; opacity: 0.9; }
-.game-rematch {
-    background: rgba(0, 0, 0, 0.25); color: #fff; border: none; border-radius: 14px; padding: 6px 14px; cursor: pointer;
-    font-size: 13px; font-family: inherit;
-}
-.message.received .game-rematch { background: var(--primary); }
 
-/* Cumpleaños */
-#birthday-banner { display: none; flex-direction: column; gap: 6px; padding: 8px 12px; background: var(--bg-panel); border-bottom: 1px solid var(--border-color); }
-.bday-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: 12px;
-    background: var(--bg-color); font-size: 14px; border: 1px solid var(--border-color);
-}
-.bday-row.today { background: linear-gradient(90deg, #fef3c7, #fde68a); color: #78350f; border-color: #fcd34d; font-weight: 600; }
-.bday-text { min-width: 0; overflow-wrap: anywhere; }
-.bday-btn { background: #f59e0b; color: #fff; border: none; border-radius: 14px; padding: 6px 12px; font-weight: 700; cursor: pointer; flex-shrink: 0; font-family: inherit; }
-.birthday-row { display: flex; gap: 8px; margin-bottom: 4px; }
-.birthday-row select { flex: 1; padding: 10px; border-radius: 10px; border: 1px solid var(--border-color); background: var(--bg-panel); color: var(--text-primary); }
-.snow-toggle { display: flex; align-items: center; gap: 8px; font-size: 14px; cursor: pointer; padding: 4px 0; }
-#birthday-overlay {
-    display: none; position: fixed; inset: 0; z-index: 99996; align-items: center; justify-content: center; padding: 20px;
-    background: rgba(15, 23, 42, 0.75);
-}
-.bday-card { background: var(--bg-panel); color: var(--text-primary); border-radius: 22px; padding: 30px 26px; max-width: 380px; width: 100%; text-align: center; display: flex; flex-direction: column; gap: 12px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5); animation: stickerIn 0.5s cubic-bezier(.34, 1.56, .64, 1); }
-.bday-cake { font-size: 72px; line-height: 1; }
-.bday-title { font-size: 24px; overflow-wrap: anywhere; }
+loginForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+        await auth.signInWithEmailAndPassword(emailInput.value.trim(), passwordInput.value);
+    } catch (e) {
+        errorMessage.textContent = "Error: " + e.message;
+        errorMessage.classList.add('show');
+    }
+});
 
-/* Navidad */
-#season-note { font-size: 12px; font-weight: 600; color: #c0392b; margin-bottom: 2px; }
-html[data-season="xmas"] .sidebar-header,
-html[data-season="xmas"] .chat-header {
-    box-shadow: 0 5px 0 0 transparent, 0 8px 14px rgba(192, 57, 43, 0.12);
-    border-image: none;
-    background-image: repeating-linear-gradient(135deg, #c0392b 0 10px, #ffffff 10px 20px);
-    background-size: 100% 4px; background-repeat: no-repeat; background-position: 0 100%;
-}
-html[data-bubble="xmas"] { --msg-out: #c0392b; }
-html[data-chatbg="xmas"] .chat-messages { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Ctext x='14' y='46' font-size='30' opacity='.22'%3E%F0%9F%8E%84%3C/text%3E%3Ctext x='78' y='110' font-size='28' opacity='.22'%3E%E2%9D%84%EF%B8%8F%3C/text%3E%3C/svg%3E"); background-size: 140px 140px; background-color: var(--bg-color); }
-#snow-layer { position: fixed; inset: 0; pointer-events: none; overflow: hidden; z-index: 5; }
-.snowflake { position: absolute; top: -20px; color: #fff; text-shadow: 0 0 4px rgba(120, 170, 220, 0.9); animation: snowFall linear infinite; }
-@keyframes snowFall {
-    0% { transform: translate3d(0, -20px, 0); }
-    50% { transform: translate3d(var(--sway), 50vh, 0); }
-    100% { transform: translate3d(calc(var(--sway) * -1), 105vh, 0); }
-}
-@media (prefers-reduced-motion: reduce) { #snow-layer { display: none; } }
+// --- Password Reset ---
+if (forgotPasswordBtn) {
+    forgotPasswordBtn.addEventListener('click', async (e) => {
+        e.preventDefault();
 
-@media (max-width: 768px) {
-    .plus-menu { left: 8px; min-width: 200px; }
-    .ttt-grid { grid-template-columns: repeat(3, 48px); }
-    .ttt-cell { width: 48px; height: 48px; }
+        // Use the email already typed in the login form, or ask inline
+        let email = emailInput.value.trim();
+        if (!email) {
+            // Show a simple inline input below the forgot-password link instead of prompt()
+            const existingBox = document.getElementById('reset-email-box');
+            if (existingBox) { existingBox.remove(); return; }
+
+            const box = document.createElement('div');
+            box.id = 'reset-email-box';
+            box.style.cssText = 'margin-top:10px; display:flex; gap:8px; align-items:center;';
+            box.innerHTML = `
+                <input type="email" id="reset-email-input" placeholder="Tu correo electrónico"
+                    style="flex:1; padding:8px 12px; border-radius:8px; border:1px solid var(--border); background:var(--input-bg); color:var(--text-primary); font-size:14px;">
+                <button id="reset-email-send" class="btn-login" style="padding:8px 14px; font-size:13px;">Enviar</button>
+            `;
+            forgotPasswordBtn.parentElement.appendChild(box);
+            document.getElementById('reset-email-input').focus();
+
+            document.getElementById('reset-email-send').addEventListener('click', async () => {
+                const val = document.getElementById('reset-email-input').value.trim();
+                if (!val) return;
+                box.remove();
+                await sendPasswordReset(val);
+            });
+            return;
+        }
+        await sendPasswordReset(email);
+    });
 }
+
+async function sendPasswordReset(email) {
+    try {
+        await auth.sendPasswordResetEmail(email);
+        alert(`Si el correo "${email}" está registrado, recibirás un enlace para restablecer tu contraseña. Revisa también tu carpeta de SPAM.`);
+    } catch (e) {
+        console.error("Error al enviar correo de recuperación:", e);
+        if (e.code === 'auth/user-not-found') {
+            alert("Este correo no está registrado en el sistema.");
+        } else if (e.code === 'auth/invalid-email') {
+            alert("El formato del correo introducido no es válido.");
+        } else {
+            alert("Error al enviar el correo de recuperación: " + e.message);
+        }
+    }
+}
+
+// El icono de cerrar sesion es una imagen: Enter/Espacio tambien lo activan (teclado)
+btnLogout.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); btnLogout.click(); }
+});
+btnLogout.addEventListener('click', async () => {
+    await updateUserStatus("offline");
+    auth.signOut();
+});
+
+// --- Render Chat ---
+
+function renderContacts(filter = '') {
+    contactList.innerHTML = '';
+    let combined = [...allGroups, ...allUsers];
+
+    const getLatestTimestamp = (entity) => {
+        if (!auth.currentUser) return 0;
+        const isGroup = entity.isGroup;
+        const chatNotes = allMessages.filter(m =>
+            isGroup ? (m.groupId === entity.uid) :
+                ((m.senderId === auth.currentUser.uid && m.receiverId === entity.uid) ||
+                 (m.senderId === entity.uid && m.receiverId === auth.currentUser.uid))
+        );
+        if (chatNotes.length > 0) {
+            const last = chatNotes[chatNotes.length - 1];
+            if (last.timestamp) {
+                return typeof last.timestamp.toMillis === 'function' ? last.timestamp.toMillis() : Date.now();
+            }
+            return Date.now();
+        }
+        return 0;
+    };
+
+    const pinnedIds = currentUserData && currentUserData.pinnedChats ? currentUserData.pinnedChats : [];
+
+    combined = combined.filter(u => {
+        if (pinnedIds.includes(u.uid)) return true;
+        if (filter) {
+            const nameToSearch = u.isGroup ? u.name : getDisplayName(u);
+            return nameToSearch.toLowerCase().includes(filter);
+        }
+        return getLatestTimestamp(u) > 0 || !!getDraft(u.uid);
+    });
+
+    combined.sort((a, b) => {
+        const aPinned = pinnedIds.includes(a.uid);
+        const bPinned = pinnedIds.includes(b.uid);
+        if (aPinned && !bPinned) return -1;
+        if (!aPinned && bPinned) return 1;
+        return getLatestTimestamp(b) - getLatestTimestamp(a);
+    });
+
+    combined.forEach(entity => {
+        const isGroup = entity.isGroup;
+        const isPinned = pinnedIds.includes(entity.uid);
+
+        const chatNotes = allMessages.filter(m =>
+            isGroup ? (m.groupId === entity.uid) :
+                ((m.senderId === auth.currentUser.uid && m.receiverId === entity.uid) ||
+                    (m.senderId === entity.uid && m.receiverId === auth.currentUser.uid))
+        );
+        let lastText = isGroup ? "Grupo creado" : "Haz clic para chatear", lastTime = "";
+        if (chatNotes.length > 0) {
+            const last = chatNotes[chatNotes.length - 1];
+            lastTime = last.time;
+            if (last.type === 'audio') lastText = '🎤 Audio';
+            else if (last.type === 'image') lastText = '📷 Imagen';
+            else if (last.type === 'file') lastText = '📎 Archivo';
+            else if (last.type === 'call') lastText = '📞 Llamada';
+            else lastText = escapeHtml(last.text); // XSS fix: escape user-generated text
+        }
+        if (chatNotes.length > 0) {
+            const lm = chatNotes[chatNotes.length - 1];
+            if (lm.type === 'game') lastText = '🎮 Juego';
+            else if (!lm.isDeleted && typeof lm.scheduledFor === 'number' && lm.scheduledFor > Date.now() && lm.senderId === auth.currentUser.uid) lastText = '⏰ Programado: ' + lastText;
+        }
+        const draftTxt = getDraft(entity.uid);
+        if (draftTxt && !(activeChatUser && activeChatUser.uid === entity.uid)) lastText = '<span class="draft-tag">Borrador:</span> ' + escapeHtml(draftTxt.replace(/\s+/g, ' ').slice(0, 60));
+        const typingTxt = getTypingText(entity);
+        if (typingTxt) lastText = `<span class="typing-inline">${escapeHtml(typingTxt)}...</span>`;
+
+        const item = document.createElement('div');
+        item.className = 'contact-item' + (isPinned ? ' pinned' : '');
+        if (activeChatUser && activeChatUser.uid === entity.uid) item.classList.add('active');
+
+        const avatar = isGroup ?
+            `https://ui-avatars.com/api/?name=${encodeURIComponent(entity.name)}&background=6366f1&color=fff` :
+            getAvatarUrl(entity, 'random', 100);
+
+        const indicator = (!isGroup && isUserOnline(entity)) ? '<div class="online-indicator"></div>' : '';
+        const roleClass = `role-${entity.role}`;
+        const entityDisplayName = escapeHtml(isGroup ? entity.name : getDisplayName(entity));
+        const safeRole = escapeHtml(entity.role || '');
+        const badge = !isGroup && entity.role ? `<span class="role-badge ${roleClass}">${safeRole}</span>` : '';
+
+        const unreadCount = getUnreadCount(entity);
+        const unreadBadge = unreadCount > 0 ? `<span class="unread-badge">${unreadCount}</span>` : '';
+
+        let contactStatusHtml = '';
+        if (!isGroup) {
+            if (isUserOnline(entity)) {
+                contactStatusHtml = `<span class="contact-status online-text">en línea</span>`;
+            } else if (entity.lastSeen) {
+                const d = entity.lastSeen.toDate ? entity.lastSeen.toDate() : new Date(entity.lastSeen);
+                const now = new Date();
+                const hh = d.getHours().toString().padStart(2, '0');
+                const mm = d.getMinutes().toString().padStart(2, '0');
+                const isToday = d.toDateString() === now.toDateString();
+                const yesterday = new Date(now); yesterday.setDate(now.getDate() - 1);
+                const isYesterday = d.toDateString() === yesterday.toDateString();
+                let timeStr;
+                if (isToday) timeStr = `hoy a las ${hh}:${mm}`;
+                else if (isYesterday) timeStr = `ayer a las ${hh}:${mm}`;
+                else timeStr = `${d.getDate()}/${d.getMonth() + 1} a las ${hh}:${mm}`;
+                contactStatusHtml = `<span class="contact-status offline-text">última vez ${timeStr}</span>`;
+            } else {
+                contactStatusHtml = `<span class="contact-status offline-text">desconectado</span>`;
+            }
+        } else {
+            contactStatusHtml = `<span class="contact-status offline-text">${entity.members ? entity.members.length + ' miembros' : 'Grupo'}</span>`;
+        }
+
+        item.innerHTML = `
+            ${indicator}
+            <img src="${avatar}">
+            <div class="contact-info">
+                <div class="contact-name-time">
+                    <span class="contact-name">${entityDisplayName}${(!isGroup && isBirthdayToday(entity)) ? ' 🎂' : ''} ${badge}</span>
+                    <div style="display: flex; align-items: center;">
+                        <span class="contact-time">${lastTime}</span>
+                        <i class="fas fa-thumbtack btn-pin ${isPinned ? 'active' : ''}" data-id="${entity.uid}" title="${isPinned ? 'Desfijar' : 'Fijar'} chat"></i>
+                    </div>
+                </div>
+                <div class="contact-status-row">${contactStatusHtml}</div>
+                <div class="contact-message-row">
+                    <div class="contact-message">${lastText}</div>
+                    ${unreadBadge}
+                </div>
+            </div>`;
+
+        // Handle Pin Toggle
+        const pinBtn = item.querySelector('.btn-pin');
+        pinBtn.addEventListener('click', (e) => {
+            e.stopPropagation(); // Prevents opening the chat
+            togglePin(entity.uid);
+        });
+
+        item.addEventListener('click', () => {
+            activeChatUser = entity;
+            document.querySelectorAll('.contact-item').forEach(el => el.classList.remove('active'));
+            item.classList.add('active');
+            activeContactName.textContent = isGroup ? entity.name : getDisplayName(entity);
+            activeContactImg.src = avatar;
+            chatHeaderInfo.classList.add('active');
+            chatHeaderText.classList.add('active');
+            welcomeMessage.style.display = 'none';
+            chatInputArea.style.display = 'flex';
+            document.getElementById('chat-header-actions').style.display = 'flex';
+
+            updateHeaderStatus();
+            renderMessages();
+            markMessagesAsRead(entity);
+            onChatActivated(entity);
+
+            // Mobile view toggle
+            if (window.innerWidth <= 768) {
+                appContainer.classList.add('show-chat');
+            }
+        });
+        contactList.appendChild(item);
+    });
+    renderBirthdayBanner();
+}
+
+async function togglePin(entityId) {
+    if (!currentUserData) return;
+
+    let pinned = currentUserData.pinnedChats || [];
+    if (pinned.includes(entityId)) {
+        pinned = pinned.filter(id => id !== entityId);
+    } else {
+        pinned.push(entityId);
+    }
+
+    try {
+        await db.collection("users").doc(auth.currentUser.uid).update({
+            pinnedChats: pinned
+        });
+        // Listener will trigger renderContacts automatically
+    } catch (e) {
+        console.error("Error toggling pin:", e);
+    }
+}
+
+function renderMessages() {
+    // Se recuerda el scroll: cada tick/reacción nueva provoca un re-render y antes
+    // te devolvía siempre al final aunque estuvieras leyendo mensajes antiguos.
+    const prevTop = chatMessages.scrollTop;
+    const nearBottom = (chatMessages.scrollHeight - chatMessages.scrollTop - chatMessages.clientHeight) < 160;
+    Array.from(chatMessages.children).forEach(c => { if (c.id !== 'welcome-message') c.remove(); });
+    renderPinnedBar();
+    if (!activeChatUser) return;
+    const chatChanged = lastRenderedChatUid !== activeChatUser.uid;
+    lastRenderedChatUid = activeChatUser.uid;
+
+    const messagesToShow = activeChatUser.isGroup ?
+        allMessages.filter(m => m.groupId === activeChatUser.uid) :
+        allMessages.filter(m => (m.senderId === auth.currentUser.uid && m.receiverId === activeChatUser.uid) || (m.senderId === activeChatUser.uid && m.receiverId === auth.currentUser.uid));
+
+    messagesToShow.forEach(msg => {
+        const el = document.createElement('div');
+        const isMine = msg.senderId === auth.currentUser.uid;
+        el.className = `message ${isMine ? 'sent' : 'received'}`;
+        el.dataset.id = msg.id;
+
+        // Is message deleted?
+        if (msg.isDeleted) {
+            el.innerHTML = `<span class="deleted-msg"><i class="fas fa-ban"></i> Este mensaje fue eliminado</span>`;
+            chatMessages.appendChild(el);
+            return; // Skip normal rendering
+        }
+
+        let senderName = "";
+        if (activeChatUser.isGroup && !isMine) {
+            const sender = allUsers.find(u => u.uid === msg.senderId);
+            // V3 FIX: escape sender name before inserting into innerHTML
+            const safeName = escapeHtml(sender ? sender.name : 'Unknown');
+            senderName = `<div style="font-size: 10px; color: var(--primary); font-weight: bold; margin-bottom: 4px;">${safeName}</div>`;
+        }
+        
+        // Render Reply Context
+        let replyHtml = '';
+        if (msg.replyTo) {
+            // V3 FIX: escape reply author name and text before inserting into innerHTML
+            const safeReplySender = escapeHtml(msg.replyTo.senderName);
+            const safeReplyText = escapeHtml(msg.replyTo.text);
+            replyHtml = `
+            <div class="reply-preview">
+                <span class="reply-sender">${safeReplySender}</span>
+                <div class="reply-text">${safeReplyText}</div>
+            </div>`;
+        }
+        
+        // Render Edited Tag
+        const editedHtml = msg.isEdited ? `<span class="edited-tag">(editado)</span>` : '';
+
+        // Options Menu (Only for my messages)
+        let optionsHtml = '';
+        if (isMine && msg.type === 'text') {
+            optionsHtml = `
+            <i class="fas fa-chevron-down message-options-btn" onclick="toggleMessageOptions('${msg.id}', event)"></i>
+            <div class="options-menu" id="options-${msg.id}">
+                <div class="options-menu-item" onclick="startEditingMessage('${msg.id}')"><i class="fas fa-pen"></i> Editar</div>
+                <div class="options-menu-item danger" onclick="deleteMessage('${msg.id}')"><i class="fas fa-trash"></i> Eliminar para todos</div>
+            </div>
+            `;
+        } else if (isMine) { // non-text but mine
+             optionsHtml = `
+            <i class="fas fa-chevron-down message-options-btn" onclick="toggleMessageOptions('${msg.id}', event)"></i>
+            <div class="options-menu" id="options-${msg.id}">
+                <div class="options-menu-item danger" onclick="deleteMessage('${msg.id}')"><i class="fas fa-trash"></i> Eliminar para todos</div>
+            </div>
+            `;
+        }
+
+        if (msg.type === 'call') {
+            // 'call' messages use fixed text generated by the app, no user input.
+            el.innerHTML = `${senderName}<i class="fas fa-video" style="margin-right:8px;"></i> ${escapeHtml(msg.text)}<span class="time">${msg.time}</span>`;
+            el.style.backgroundColor = 'var(--primary)';
+            el.style.cursor = 'pointer';
+            el.onclick = () => {
+                const caller = allUsers.find(u => u.uid === msg.senderId) || currentUserData;
+                startCall(msg.audioOnly || false, true, caller);
+            };
+        } else if (msg.type === 'audio') {
+            if (msg.audioId) {
+                // Nota de voz nueva: se descarga solo al pulsar "Escuchar" (el historial no pesa)
+                el.innerHTML = `${replyHtml}${senderName}<div class="voice-message-bubble"><button type="button" class="voice-play-btn" data-audio-id="${escapeHtml(msg.audioId)}"><i class="fas fa-play"></i> Escuchar nota de voz</button></div><span class="time">${msg.time}</span>${optionsHtml}`;
+                const playBtn = el.querySelector('.voice-play-btn');
+                if (playBtn) playBtn.addEventListener('click', () => loadAndPlayAudio(msg.audioId, playBtn));
+            } else {
+                // Audios antiguos: solo se aceptan URLs https o audio embebido
+                const rawAudio = typeof msg.text === 'string' ? msg.text : '';
+                const safeAudioUrl = (rawAudio.startsWith('https://') || rawAudio.startsWith('data:audio/')) ? rawAudio : '';
+                el.innerHTML = `${replyHtml}${senderName}<div class="voice-message-bubble"><i class="fas fa-microphone"></i><audio controls></audio></div><span class="time">${msg.time}</span>${optionsHtml}`;
+                const legacyAudio = el.querySelector('audio');
+                if (legacyAudio && safeAudioUrl) legacyAudio.src = safeAudioUrl;
+            }
+        } else if (msg.type === 'poll' && msg.poll && Array.isArray(msg.poll.options)) {
+            el.innerHTML = `${replyHtml}${senderName}<div class="poll-box"><div class="poll-q"></div><div class="poll-opts"></div><div class="poll-total"></div></div><span class="time">${msg.time}</span>${optionsHtml}`;
+            buildPollBox(el.querySelector('.poll-box'), msg);
+        } else if (msg.type === 'game' && msg.game) {
+            el.innerHTML = `${replyHtml}${senderName}<div class="game-box"></div><span class="time">${msg.time}</span>${optionsHtml}`;
+            buildGameBox(el.querySelector('.game-box'), msg);
+        } else if (msg.type === 'image') {
+           const safeImgUrl = msg.text.startsWith('https://') ? msg.text : '';
+           el.innerHTML = `${replyHtml}${senderName}<img src="${escapeHtml(safeImgUrl)}" style="max-width:100%; border-radius:10px; cursor:pointer;" onclick="window.open('${escapeHtml(safeImgUrl)}', '_blank')"><span class="time">${msg.time}</span>${optionsHtml}`;
+        } else if (msg.type === 'file') {
+           const safeFileUrl = msg.text.startsWith('https://') ? msg.text : '';
+           el.innerHTML = `${replyHtml}${senderName}<div class="file-attachment"><i class="fas fa-file-alt"></i> <a href="${escapeHtml(safeFileUrl)}" target="_blank" style="color:white; text-decoration:underline;">Ver archivo adjunto</a></div><span class="time">${msg.time}</span>${optionsHtml}`;
+        } else {
+            // V3 FIX: text messages from users MUST be escaped to prevent XSS.
+            // Los saltos de línea se escriben DESPUÉS de escapar, así que no abren la puerta a HTML ajeno.
+            if (msg.sticker === true && STICKERS.includes(msg.text)) {
+                // v3.4.15: sticker = emoji grande sin burbuja (solo los de la lista, nunca texto libre)
+                el.classList.add('sticker-msg');
+                el.innerHTML = `${replyHtml}${senderName}<span class="sticker-big">${escapeHtml(msg.text)}</span><span class="time">${msg.time}</span>${optionsHtml}`;
+            } else {
+                if (isEmojiOnly(msg.text)) el.classList.add('emoji-only');
+                const safeText = escapeHtml(msg.text).replace(/\r?\n/g, '<br>');
+                const fwdHtml = msg.forwarded === true ? '<div class="fwd-tag"><i class="fas fa-share"></i> Reenviado</div>' : '';
+                el.innerHTML = `${replyHtml}${senderName}${fwdHtml}${safeText}${editedHtml}<span class="time">${msg.time}</span>${optionsHtml}`;
+            }
+        }
+        
+        // v3.4.9: ticks de lectura (✓ ✓✓), reacciones y pulsación larga
+        decorateMessage(el, msg, isMine);
+        appendScheduledTag(el, msg, isMine); // v3.4.20: "se enviará mañana..." con botón Cancelar
+
+        // v3.4.15: deslizar hacia la derecha para responder (el mensaje sigue al dedo)
+        attachSwipeToReply(el, msg);
+
+        chatMessages.appendChild(el);
+    });
+    checkConfetti(messagesToShow);
+    if (chatChanged || nearBottom) {
+        setTimeout(() => { chatMessages.scrollTop = chatMessages.scrollHeight; }, 50);
+    } else {
+        chatMessages.scrollTop = prevTop;
+    }
+    applyChatSearchHighlight(false);
+    refreshVoiceButtons();
+}
+
+sendBtn.addEventListener('click', () => sendMessage());
+// v3.4.11: Enter envía; Mayús+Enter (o Ctrl+Enter) deja pasar el salto de línea nativo del textarea.
+// e.isComposing evita enviar al confirmar una palabra con el teclado de predicción/IME.
+messageInput.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    if (e.shiftKey) return;
+    e.preventDefault();
+    sendMessage();
+});
+
+// El campo crece con cada línea (máx. 6) y luego muestra scroll interno.
+function autoSizeMessageInput() {
+    messageInput.style.height = 'auto';
+    const full = messageInput.scrollHeight;
+    if (!full) { messageInput.style.height = ''; return; } // oculto (grabando/otra pantalla): no fijar 0px
+    messageInput.style.height = Math.min(full, 120) + 'px';
+    messageInput.style.overflowY = full > 120 ? 'auto' : 'hidden';
+}
+
+messageInput.addEventListener('input', () => {
+    autoSizeMessageInput();
+    if (messageInput.value.trim().length > 0) {
+        sendBtn.style.display = 'flex';
+        voiceBtn.style.display = 'none';
+    } else {
+        sendBtn.style.display = 'none';
+        voiceBtn.style.display = 'flex';
+    }
+});
+
+async function sendMessage(overrideText = null, type = 'text', audioOnly = false, extra = null) {
+    const text = overrideText || messageInput.value.trim();
+    if (!text || !activeChatUser || parentalLocked) return;
+
+    // Profanity Check (sólo para texto)
+    if (type === 'text' && hasProfanity(text)) {
+        applyStrike();
+        return; // Stop message from being sent
+    }
+
+    // Note: Input is cleared only on successful send now to prevent data loss on error.
+
+    // Si estamos editando un mensaje existente y es de tipo texto
+    if (editingMessageId && type === 'text') {
+        try {
+            await db.collection("messages").doc(editingMessageId).update({
+                text: text,
+                isEdited: true
+            });
+            editingMessageId = null; // Reset
+            replyingToMessage = null;
+            // FIX: cancelReplyMode() solo vacía el input si editingMessageId sigue activo,
+            // y aquí ya se había puesto a null, así que el texto editado se quedaba escrito.
+            messageInput.value = '';
+            messageInput.dispatchEvent(new Event('input'));
+            const editBox = document.getElementById('reply-box-input');
+            if (editBox) editBox.classList.remove('active');
+        } catch (e) {
+            console.error("Error al editar mensaje:", e);
+            alert("No se pudo editar el mensaje. Inténtalo de nuevo.");
+        }
+        return;
+    }
+
+    const now = new Date();
+    const time = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
+    
+    // Preparar el mensaje nuevo
+    const messageData = {
+        senderId: auth.currentUser.uid,
+        text: text,
+        type: type,
+        audioOnly: audioOnly,
+        time: time,
+        timestamp: firebase.firestore.FieldValue.serverTimestamp(),
+        readBy: [auth.currentUser.uid] // Sender has already "read" it
+    };
+    if (extra) Object.assign(messageData, extra);
+
+    // Agregar contexto de respuesta si existe
+    if (replyingToMessage) {
+        messageData.replyTo = replyingToMessage;
+        cancelReplyMode(); // Reset visual state
+    }
+
+    if (activeChatUser.isGroup) {
+        messageData.groupId = activeChatUser.uid;
+    } else {
+        messageData.receiverId = activeChatUser.uid;
+    }
+
+    try {
+        console.log("Intentando enviar mensaje:", messageData);
+        await db.collection("messages").add(messageData);
+        console.log("Mensaje enviado con éxito");
+        
+        // Clear input only on success
+        if (!overrideText) {
+            messageInput.value = '';
+            messageInput.dispatchEvent(new Event('input'));
+        }
+    } catch (e) {
+        console.error("Error completo al enviar mensaje:", e);
+        // Mostrar error detallado para facilitar el diagnóstico
+        let errorMsg = "Error al enviar el mensaje.\n";
+        if (e.code === 'permission-denied') {
+            errorMsg += "❌ Sin permisos en Firestore. Comprueba que tu sesión sigue activa y que las reglas de seguridad permiten escribir mensajes.";
+        } else if (e.code === 'unauthenticated') {
+            errorMsg += "❌ No estás autenticado. Por favor, cierra sesión y vuelve a entrar.";
+        } else if (e.code === 'unavailable') {
+            errorMsg += "❌ Sin conexión a internet. Comprueba tu red e inténtalo de nuevo.";
+        } else {
+            errorMsg += "Código: " + (e.code || 'desconocido') + "\nDetalle: " + e.message;
+        }
+        alert(errorMsg);
+    }
+}
+
+// Global click to close options menu
+document.addEventListener('click', () => {
+    document.querySelectorAll('.options-menu').forEach(m => m.classList.remove('active'));
+});
+
+// UI helpers para responder/editar/borrar
+window.toggleMessageOptions = function(msgId, event) {
+    event.stopPropagation();
+    document.querySelectorAll('.options-menu').forEach(m => {
+        if (m.id !== `options-${msgId}`) m.classList.remove('active');
+    });
+    const menu = document.getElementById(`options-${msgId}`);
+    if (menu) menu.classList.toggle('active');
+};
+
+window.deleteMessage = async function(msgId) {
+    if(!confirm("¿Deseas eliminar este mensaje para todos?")) return;
+    try {
+        await db.collection("messages").doc(msgId).update({
+            isDeleted: true,
+            text: ""
+        });
+    } catch(e) { console.error("Error eliminando mensaje:", e); }
+};
+
+window.startEditingMessage = function(msgId) {
+    const msg = allMessages.find(m => m.id === msgId);
+    if (!msg) return;
+
+    editingMessageId = msgId;
+    messageInput.value = msg.text;
+    messageInput.dispatchEvent(new Event('input')); // muestra el botón de enviar
+    messageInput.focus();
+    // Reutilizamos la caja de reply visual para notificar que estamos editando
+    const replyBox = document.getElementById('reply-box-input');
+    document.getElementById('reply-sender-name').textContent = "Editando mensaje...";
+    document.getElementById('reply-text-preview').textContent = msg.text;
+    replyBox.classList.add('active');
+};
+
+function prepareReply(msgId, senderName, text) {
+    editingMessageId = null; // Can't edit and reply at the same time
+    replyingToMessage = { id: msgId, senderName, text };
+    
+    const replyBox = document.getElementById('reply-box-input');
+    document.getElementById('reply-sender-name').textContent = `Responder a ${senderName}`;
+    document.getElementById('reply-text-preview').textContent = text;
+    replyBox.classList.add('active');
+    messageInput.focus();
+}
+
+const btnCloseReply = document.getElementById('btn-close-reply');
+if(btnCloseReply) {
+    btnCloseReply.addEventListener('click', cancelReplyMode);
+}
+
+function cancelReplyMode() {
+    replyingToMessage = null;
+    if(editingMessageId) {
+        editingMessageId = null;
+        messageInput.value = '';
+        messageInput.dispatchEvent(new Event('input'));
+    }
+    const replyBox = document.getElementById('reply-box-input');
+    if (replyBox) replyBox.classList.remove('active');
+}
+
+// Voice recording logic has been migrated to the top of the file
+
+// --- Unread / Read Logic ---
+
+function markMessagesAsRead(entity) {
+    if (!auth.currentUser || !entity) return;
+    const uid = auth.currentUser.uid;
+
+    const unread = allMessages.filter(m => {
+        if (readMessageIds.has(m.id)) return false;
+        const isForMe = entity.isGroup
+            ? (m.groupId === entity.uid && m.senderId !== uid)
+            : (m.receiverId === uid && m.senderId === entity.uid);
+        return isForMe;
+    });
+
+    if (unread.length === 0) return;
+
+    // Marcar en el Set local INMEDIATAMENTE — nunca se borra aunque Firestore tarde
+    unread.forEach(m => readMessageIds.add(m.id));
+    renderContacts(); // Badge desaparece al instante
+
+    // Persistir en Firestore en segundo plano
+    const batch = db.batch();
+    unread.forEach(m => {
+        batch.update(db.collection("messages").doc(m.id), {
+            readBy: firebase.firestore.FieldValue.arrayUnion(uid)
+        });
+    });
+    batch.commit().catch(e => console.error("Error marking as read:", e));
+}
+
+function getUnreadCount(entity) {
+    if (!auth.currentUser) return 0;
+    const uid = auth.currentUser.uid;
+
+    return allMessages.filter(m => {
+        if (readMessageIds.has(m.id)) return false;
+        if (m.senderId === uid) return false;
+        const isForMe = entity.isGroup
+            ? (m.groupId === entity.uid)
+            : (m.receiverId === uid && m.senderId === entity.uid);
+        // Considerar leídos los que ya tienen nuestro uid en readBy (de sesiones anteriores)
+        const alreadyRead = m.readBy && m.readBy.includes(uid);
+        return isForMe && !alreadyRead;
+    }).length;
+}
+
+// --- Group Management Logic ---
+
+btnNewGroup.addEventListener('click', () => {
+    groupModal.classList.add('active');
+    renderMemberSelection();
+});
+
+closeGroupModal.addEventListener('click', () => {
+    groupModal.classList.remove('active');
+    groupNameInput.value = '';
+    if (memberSearchInput) { memberSearchInput.value = ''; }
+});
+
+if (memberSearchInput) {
+  memberSearchInput.addEventListener('input', () => {
+    renderMemberSelection(memberSearchInput.value.trim().toLowerCase());
+  });
+}
+
+function renderMemberSelection(filter = '') {
+    // Keep track of currently checked ones so we don't lose them on re-render
+    const checkedUids = Array.from(memberSelectionList.querySelectorAll('input:checked'))
+        .map(input => input.value);
+
+    memberSelectionList.innerHTML = '';
+
+    // Filter users (excluding self)
+    const filteredUsers = allUsers.filter(user => {
+        if (user.uid === auth.currentUser.uid) return false;
+        if (!filter) return true;
+        return user.name.toLowerCase().includes(filter) || user.email.toLowerCase().includes(filter);
+    });
+
+    if (filteredUsers.length === 0) {
+        memberSelectionList.innerHTML = '<div style="color: var(--text-secondary); padding: 10px; text-align: center;">No se encontraron contactos</div>';
+        return;
+    }
+
+    filteredUsers.forEach(user => {
+        const item = document.createElement('div');
+        item.className = 'member-item';
+        const isChecked = checkedUids.includes(user.uid) ? 'checked' : '';
+        item.innerHTML = `
+            <input type="checkbox" id="check-${user.uid}" value="${user.uid}" ${isChecked}>
+            <label for="check-${user.uid}">${user.name} (${user.email})</label>
+        `;
+        memberSelectionList.appendChild(item);
+    });
+}
+
+btnCreateGroupSubmit.addEventListener('click', async () => {
+    const name = groupNameInput.value.trim();
+    if (!name) return alert("Por favor, ponle un nombre al grupo.");
+
+    const selectedMembers = Array.from(memberSelectionList.querySelectorAll('input:checked'))
+        .map(input => input.value);
+
+    if (selectedMembers.length === 0) return alert("Selecciona al menos un miembro.");
+
+    // Include self
+    selectedMembers.push(auth.currentUser.uid);
+
+    try {
+        await db.collection("groups").add({
+            name: name,
+            members: selectedMembers,
+            createdBy: auth.currentUser.uid,
+            createdAt: firebase.firestore.FieldValue.serverTimestamp()
+        });
+        groupModal.classList.remove('active');
+        groupNameInput.value = '';
+        alert("¡Grupo creado con éxito!");
+    } catch (e) {
+        alert("Error creando grupo: " + e.message);
+    }
+});
+
+// Mobile Back Button
+btnBackSidebar.addEventListener('click', () => {
+    appContainer.classList.remove('show-chat');
+});
+
+// --- Dial Pad Logic ---
+btnOpenDialpad.addEventListener('click', () => {
+    currentDialedNumber = "";
+    dialpadNumberDisplay.textContent = "";
+    dialpadError.textContent = "";
+    dialpadModal.classList.add('active');
+});
+
+closeDialpadModal.addEventListener('click', () => {
+    dialpadModal.classList.remove('active');
+});
+
+dialBtns.forEach(btn => {
+    btn.addEventListener('click', () => {
+        const val = btn.getAttribute('data-val');
+        if (val) {
+            if (currentDialedNumber.length < 4) {
+                currentDialedNumber += val;
+                dialpadNumberDisplay.textContent = currentDialedNumber;
+                dialpadError.textContent = "";
+            }
+        }
+    });
+});
+
+btnDialpadDelete.addEventListener('click', () => {
+    currentDialedNumber = currentDialedNumber.slice(0, -1);
+    dialpadNumberDisplay.textContent = currentDialedNumber;
+    dialpadError.textContent = "";
+});
+
+btnDialpadCall.addEventListener('click', async () => {
+    if (currentDialedNumber.length < 4) {
+        dialpadError.textContent = "El número debe tener 4 dígitos";
+        return;
+    }
+
+    try {
+        const snapshot = await db.collection("users").where("phoneNumber", "==", currentDialedNumber).get();
+        if (snapshot.empty) {
+            dialpadError.textContent = "Usuario no encontrado";
+            return;
+        }
+
+        // We search in allUsers to ge the full entity object
+        const entity = allUsers.find(u => u.phoneNumber === currentDialedNumber);
+
+        if (entity) {
+            dialpadModal.classList.remove('active');
+            startCall(false, false, entity); // Direct Call
+        } else {
+            dialpadError.textContent = "Error al abrir el chat";
+        }
+    } catch (e) {
+        console.error("Dialpad search error:", e);
+        dialpadError.textContent = "Error en la búsqueda";
+    }
+});
+
+function openChatWith(entity) {
+    activeChatUser = entity;
+    const items = document.querySelectorAll('.contact-item');
+    items.forEach(el => el.classList.remove('active'));
+
+    activeContactName.textContent = entity.isGroup ? entity.name : getDisplayName(entity);
+    const avatar = entity.isGroup ?
+        `https://ui-avatars.com/api/?name=${encodeURIComponent(entity.name)}&background=6366f1&color=fff` :
+        getAvatarUrl(entity, 'random', 100);
+    activeContactImg.src = avatar;
+
+    chatHeaderInfo.classList.add('active');
+    chatHeaderText.classList.add('active');
+    welcomeMessage.style.display = 'none';
+    chatInputArea.style.display = 'flex';
+
+    updateHeaderStatus();
+    updatePollButton();
+    renderMessages();
+    markMessagesAsRead(entity);
+    onChatActivated(entity);
+
+    if (window.innerWidth <= 768) {
+        appContainer.classList.add('show-chat');
+    }
+}
+
+// --- Directory Logic ---
+btnOpenDirectory.addEventListener('click', () => {
+    directoryModal.classList.add('active');
+    directorySearchInput.value = "";
+    renderDirectory();
+});
+
+closeDirectoryModal.addEventListener('click', () => {
+    directoryModal.classList.remove('active');
+});
+
+directorySearchInput.addEventListener('input', () => {
+    renderDirectory(directorySearchInput.value.trim().toLowerCase());
+});
+
+function renderDirectory(filter = "") {
+    directoryList.innerHTML = "";
+
+    // V6 FIX: Directory now shows ONLY users registered in Firestore.
+    // No personal data is hardcoded in the source code.
+    const displayList = allUsers.map(u => ({
+        uid: u.uid,
+        name: u.name,
+        phoneNumber: u.phoneNumber,
+        photoURL: u.photoURL,
+        isRegistered: true
+    }));
+
+    // Filter and Sort
+    const filtered = displayList.filter(u => {
+        if (!filter) return true;
+        return u.name.toLowerCase().includes(filter) ||
+               (u.phoneNumber && u.phoneNumber.includes(filter));
+    });
+
+    if (filtered.length === 0) {
+        directoryList.innerHTML = '<div style="text-align: center; color: var(--text-secondary); padding: 20px;">No se encontraron usuarios</div>';
+        return;
+    }
+
+    // Sort by name
+    filtered.sort((a, b) => a.name.localeCompare(b.name));
+
+    filtered.forEach(user => {
+        const item = document.createElement('div');
+        item.className = "directory-item";
+        // V3 FIX: escape user data before inserting into innerHTML
+        const safeName = escapeHtml(user.name);
+        const safePhone = escapeHtml(user.phoneNumber || '—');
+        const avatar = getAvatarUrl(user, 'random', 100);
+
+        item.innerHTML = `
+            <div class="directory-item-info">
+                <img src="${avatar}">
+                <div class="directory-item-text">
+                    <h4>${safeName}</h4>
+                    <span>SEK: ${safePhone}</span>
+                </div>
+            </div>
+            <div style="display: flex; gap: 8px;">
+                <button class="btn-directory-action" data-action="chat" style="background: var(--primary); color: white;">
+                    <i class="fas fa-comment"></i>
+                </button>
+                <button class="btn-directory-action" data-action="call" style="background: #25d366; color: white;">
+                    <i class="fas fa-phone"></i>
+                </button>
+            </div>
+        `;
+
+        item.querySelector('[data-action="chat"]').addEventListener('click', () => {
+            directoryModal.classList.remove('active');
+            openChatWith(user);
+        });
+
+        item.querySelector('[data-action="call"]').addEventListener('click', () => {
+            directoryModal.classList.remove('active');
+            const fullUser = allUsers.find(u => u.uid === user.uid) || user;
+            startCall(false, false, fullUser);
+        });
+
+        directoryList.appendChild(item);
+    });
+}
+
+// Update openChatWith to show header actions
+const originalOpenChatWith = openChatWith;
+openChatWith = function (entity) {
+    originalOpenChatWith(entity);
+    const headerActions = document.getElementById('chat-header-actions');
+    if (headerActions) headerActions.style.display = 'flex';
+};
+
+
+// --- WhatsApp Features (v2.17) ---
+const emojiBtn = document.getElementById('emoji-btn');
+const attachBtn = document.getElementById('attach-btn');
+const fileInput = document.getElementById('file-input');
+let emojiPicker = null;
+
+// Search contacts
+const contactSearchInput = document.getElementById('contact-search-input');
+if (contactSearchInput) {
+    contactSearchInput.addEventListener('input', (e) => {
+        renderContacts(e.target.value.toLowerCase());
+    });
+}
+if (emojiBtn) {
+    emojiBtn.addEventListener('click', () => {
+        if (emojiPicker) { emojiPicker.remove(); emojiPicker = null; return; }
+        emojiPicker = buildEmojiPanel();
+        document.getElementById('chat-input-area').appendChild(emojiPicker);
+    });
+}
+
+// Close emoji picker when clicking outside
+document.addEventListener('click', (e) => {
+    if (emojiPicker && !emojiPicker.contains(e.target) && e.target !== emojiBtn) {
+        emojiPicker.remove();
+        emojiPicker = null;
+    }
+});
+
+// --- Attachment Logic ---
+if (attachBtn) {
+    attachBtn.addEventListener('click', () => fileInput.click());
+}
+
+if (fileInput) {
+    fileInput.addEventListener('change', async (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+
+        if (file.size > 5 * 1024 * 1024) {
+            alert("El archivo es demasiado grande (máx 5MB)");
+            return;
+        }
+
+        const fileName = `${Date.now()}_${file.name}`;
+        const storageRef = storage.ref().child(`chat_files/${fileName}`);
+
+        try {
+            const snapshot = await storageRef.put(file);
+            const url = await snapshot.ref.getDownloadURL();
+            await sendMessage(url, file.type.startsWith('image/') ? 'image' : 'file');
+        } catch (err) {
+            console.error("Error subiendo archivo:", err);
+            alert("Error al subir el archivo.");
+        }
+    });
+}
+
+// --- Alias Logic ---
+const aliasModal = document.getElementById('alias-modal');
+const aliasInput = document.getElementById('alias-input');
+const btnSaveAlias = document.getElementById('btn-save-alias');
+const btnEditAlias = document.getElementById('btn-edit-alias');
+const closeAliasModal = document.getElementById('close-alias-modal');
+
+btnEditAlias.addEventListener('click', () => {
+    aliasInput.value = currentUserData.alias || '';
+    fillBirthdayFields();
+    aliasModal.classList.add('active');
+    setTimeout(() => aliasInput.focus(), 100);
+});
+
+closeAliasModal.addEventListener('click', () => aliasModal.classList.remove('active'));
+
+aliasModal.addEventListener('click', (e) => {
+    if (e.target === aliasModal) aliasModal.classList.remove('active');
+});
+
+btnSaveAlias.addEventListener('click', async () => {
+    const alias = aliasInput.value.trim();
+    const birthday = readBirthdayFields();
+    if (birthday === null) { alert('Para guardar tu cumpleaños elige el día y el mes (y que el día exista en ese mes).'); return; }
+    try {
+        await db.collection("users").doc(auth.currentUser.uid).update({ alias, birthday });
+        currentUserData.alias = alias;
+        currentUserData.birthday = birthday;
+        showChatScreen(); // Actualiza el nombre en el sidebar
+        aliasModal.classList.remove('active');
+    } catch (e) {
+        console.error("Error guardando alias:", e);
+        alert("Error al guardar el alias. Inténtalo de nuevo.");
+    }
+});
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+// NUEVAS FUNCIONES v3.4.9
+// 1 Escritura · 2 Ticks · 3 Reacciones · 4 Foto de perfil
+// 5 Editar (arreglos arriba) · 6 Buscar en chat · 7 Tema · 8 Sonidos
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ─── 1. Indicador de escritura ─────────────────────────────────────────────
+// Se guarda en el propio documento del usuario (typingTo / typingAt), que las reglas
+// actuales ya permiten escribir. Máx. 1 escritura cada 3 s mientras tecleas.
+let typingTimer = null;
+let lastTypingWrite = 0;
+let typingActiveFor = null;
+let typingWasActive = false;
+const TYPING_FRESH_MS = 6500;
+
+function isUserTypingIn(u, ctxId) {
+    return u.typingTo === ctxId && (Date.now() - (typingSeenAt[u.uid] || 0)) < TYPING_FRESH_MS;
+}
+
+function getTypingText(entity) {
+    if (!entity || !auth.currentUser) return '';
+    if (entity.isGroup) {
+        const members = entity.members || [];
+        const names = allUsers
+            .filter(u => members.includes(u.uid) && isUserTypingIn(u, entity.uid))
+            .map(u => getDisplayName(u));
+        if (names.length === 0) return '';
+        if (names.length === 1) return `${names[0]} está escribiendo`;
+        if (names.length === 2) return `${names[0]} y ${names[1]} están escribiendo`;
+        return 'Varios están escribiendo';
+    }
+    const u = allUsers.find(x => x.uid === entity.uid);
+    return (u && isUserTypingIn(u, auth.currentUser.uid)) ? 'escribiendo' : '';
+}
+
+function notifyTyping() {
+    if (!auth.currentUser || !activeChatUser || editingMessageId || draftRestoring) return;
+    if (messageInput.value.trim() === '') { stopTyping(); return; }
+    const now = Date.now();
+    if (typingActiveFor !== activeChatUser.uid || now - lastTypingWrite > 3000) {
+        lastTypingWrite = now;
+        typingActiveFor = activeChatUser.uid;
+        db.collection("users").doc(auth.currentUser.uid)
+            .update({ typingTo: activeChatUser.uid, typingAt: now })
+            .catch(() => { });
+    }
+    clearTimeout(typingTimer);
+    typingTimer = setTimeout(stopTyping, 4000);
+}
+
+function stopTyping() {
+    clearTimeout(typingTimer);
+    if (!typingActiveFor) return;
+    typingActiveFor = null;
+    lastTypingWrite = 0;
+    if (auth.currentUser) {
+        db.collection("users").doc(auth.currentUser.uid)
+            .update({ typingTo: null, typingAt: null })
+            .catch(() => { });
+    }
+}
+
+messageInput.addEventListener('input', notifyTyping);
+messageInput.addEventListener('blur', stopTyping);
+messageInput.addEventListener('keydown', (e) => {
+    // Esc cancela una edición o una respuesta en curso
+    if (e.key === 'Escape' && (editingMessageId || replyingToMessage)) cancelReplyMode();
+});
+
+// Caducidad si el otro cierra la pestaña a medias: refresca cuando deja de estar vigente.
+setInterval(() => {
+    if (!auth.currentUser) return;
+    const active = allUsers.some(u => u.typingTo && (Date.now() - (typingSeenAt[u.uid] || 0)) < TYPING_FRESH_MS);
+    if (typingWasActive && !active) {
+        updateHeaderStatus();
+        const f = document.getElementById('contact-search-input');
+        renderContacts(f ? f.value.toLowerCase() : '');
+    }
+    typingWasActive = active;
+}, 2000);
+
+
+// ─── 2. Confirmaciones de lectura (✓ enviado, ✓✓ recibido, ✓✓ azul leído) ──
+// "Recibido" = el dispositivo del destinatario ya tiene el mensaje (deliveredTo).
+// "Leído" reutiliza readBy, que la app ya actualizaba al abrir el chat.
+const deliveredPending = new Set();
+
+function markDelivered() {
+    if (!auth.currentUser) return;
+    const uid = auth.currentUser.uid;
+    const myGroupIds = new Set(allGroups.map(g => g.uid));
+    const toMark = allMessages.filter(m =>
+        m.senderId !== uid &&
+        m.type !== 'call' &&
+        !deliveredPending.has(m.id) &&
+        !(m.deliveredTo && m.deliveredTo.includes(uid)) &&
+        (m.receiverId === uid || (m.groupId && myGroupIds.has(m.groupId)))
+    );
+    if (toMark.length === 0) return;
+
+    // Firestore admite 500 operaciones por lote
+    for (let i = 0; i < toMark.length; i += 400) {
+        const batch = db.batch();
+        toMark.slice(i, i + 400).forEach(m => {
+            deliveredPending.add(m.id); // no se reintenta en esta sesión aunque falle
+            batch.update(db.collection("messages").doc(m.id), {
+                deliveredTo: firebase.firestore.FieldValue.arrayUnion(uid)
+            });
+        });
+        batch.commit().catch(e => console.warn("No se pudo marcar como recibido:", e.code || e.message));
+    }
+}
+
+function getTicksHtml(msg) {
+    if (!msg.timestamp || typeof msg.timestamp.toMillis !== 'function') {
+        return `<span class="msg-ticks" title="Enviando"><i class="far fa-clock" style="font-size:10px;letter-spacing:0;"></i></span>`;
+    }
+    const sender = msg.senderId;
+    let recipients;
+    if (msg.groupId) {
+        const g = allGroups.find(x => x.uid === msg.groupId);
+        recipients = g ? (g.members || []).filter(id => id !== sender) : [];
+    } else {
+        recipients = msg.receiverId ? [msg.receiverId] : [];
+    }
+    const readBy = msg.readBy || [];
+    const deliveredTo = msg.deliveredTo || [];
+    if (recipients.length === 0) return `<span class="msg-ticks" title="Enviado">✓</span>`;
+
+    if (recipients.every(r => readBy.includes(r))) {
+        return `<span class="msg-ticks read" title="Leído">✓✓</span>`;
+    }
+    if (recipients.every(r => deliveredTo.includes(r) || readBy.includes(r))) {
+        return `<span class="msg-ticks" title="Recibido">✓✓</span>`;
+    }
+    return `<span class="msg-ticks" title="Enviado">✓</span>`;
+}
+
+
+// ─── 3. Reacciones a mensajes ──────────────────────────────────────────────
+const REACTION_EMOJIS = ['❤️', '😂', '👍', '😮', '😢', '🙏'];
+let reactionPickerOpenedAt = 0;
+
+function decorateMessage(el, msg, isMine) {
+    if (msg.type === 'call') return;
+
+    // Ticks dentro de la hora del mensaje
+    if (isMine) {
+        const t = el.querySelector('.time');
+        if (t) t.insertAdjacentHTML('beforeend', getTicksHtml(msg));
+    }
+
+    // Reacciones existentes (se pintan con DOM/textContent y solo emojis de la lista)
+    const myUid = auth.currentUser.uid;
+    const counts = {};
+    Object.values(msg.reactions || {}).forEach(e => {
+        if (REACTION_EMOJIS.includes(e)) counts[e] = (counts[e] || 0) + 1;
+    });
+    const mineEmoji = msg.reactions && msg.reactions[myUid];
+    // v3.4.15: reacciones NUEVAS (respecto a la última vez que se pintó este mensaje) se animan
+    const prevReacts = reactionSnapshot.get(msg.id);
+    const freshEmojis = new Set();
+    if (prevReacts) {
+        Object.entries(msg.reactions || {}).forEach(([uid, em]) => {
+            if (prevReacts[uid] !== em && REACTION_EMOJIS.includes(em)) freshEmojis.add(em);
+        });
+    }
+    reactionSnapshot.set(msg.id, Object.assign({}, msg.reactions || {}));
+    const keys = Object.keys(counts);
+    if (keys.length > 0) {
+        el.classList.add('has-reactions');
+        const bar = document.createElement('div');
+        bar.className = 'message-reactions';
+        keys.forEach(emoji => {
+            const chip = document.createElement('span');
+            if (emoji === mineEmoji) chip.className = 'mine';
+            if (freshEmojis.has(emoji)) chip.classList.add('react-pop');
+            chip.textContent = emoji;
+            if (counts[emoji] > 1) {
+                const c = document.createElement('span');
+                c.className = 'reaction-count';
+                c.textContent = ' ' + counts[emoji];
+                chip.appendChild(c);
+            }
+            bar.appendChild(chip);
+        });
+        el.appendChild(bar);
+        if (freshEmojis.size) spawnReactionBurst(el, Array.from(freshEmojis)[0]);
+    }
+
+    // Pulsación larga (móvil) o clic derecho (escritorio)
+    let lpTimer = null, sx = 0, sy = 0;
+    el.addEventListener('touchstart', (e) => {
+        sx = e.touches[0].clientX; sy = e.touches[0].clientY;
+        clearTimeout(lpTimer);
+        lpTimer = setTimeout(() => { lpTimer = null; showReactionPicker(el, msg); }, 500);
+    }, { passive: true });
+    el.addEventListener('touchmove', (e) => {
+        if (!lpTimer) return;
+        const t = e.touches[0];
+        if (Math.abs(t.clientX - sx) > 10 || Math.abs(t.clientY - sy) > 10) { clearTimeout(lpTimer); lpTimer = null; }
+    }, { passive: true });
+    ['touchend', 'touchcancel'].forEach(ev => el.addEventListener(ev, () => {
+        if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; }
+    }, { passive: true }));
+    el.addEventListener('contextmenu', (e) => {
+        // No se bloquea el menú nativo si hay texto seleccionado (para poder copiar)
+        if (window.getSelection && String(window.getSelection()).length > 0) return;
+        e.preventDefault();
+        showReactionPicker(el, msg);
+    });
+}
+
+function closeReactionPickers() {
+    document.querySelectorAll('.reaction-picker').forEach(p => p.remove());
+}
+
+function showReactionPicker(el, msg) {
+    closeReactionPickers();
+    const myEmoji = msg.reactions && msg.reactions[auth.currentUser.uid];
+    const picker = document.createElement('div');
+    picker.className = 'reaction-picker';
+    REACTION_EMOJIS.forEach(emoji => {
+        const s = document.createElement('span');
+        s.textContent = emoji;
+        if (emoji === myEmoji) s.classList.add('selected');
+        s.addEventListener('click', (e) => {
+            e.stopPropagation();
+            closeReactionPickers();
+            toggleReaction(msg.id, emoji);
+        });
+        picker.appendChild(s);
+    });
+    // v3.4.15: acciones extra (responder y, en grupos, fijar)
+    if (!msg.isDeleted) {
+        const rp = document.createElement('span');
+        rp.className = 'picker-action'; rp.textContent = '↩️'; rp.title = 'Responder';
+        rp.addEventListener('click', (e) => { e.stopPropagation(); closeReactionPickers(); startReplyTo(msg); });
+        picker.appendChild(rp);
+        if (msg.type === 'text') {
+            const fp = document.createElement('span');
+            fp.className = 'picker-action'; fp.textContent = '➡️'; fp.title = 'Reenviar';
+            fp.addEventListener('click', (e) => { e.stopPropagation(); closeReactionPickers(); openForwardModal(msg); });
+            picker.appendChild(fp);
+        }
+        if (activeChatUser && activeChatUser.isGroup && canPinInActiveGroup() && msg.type === 'text' && !msg.sticker) {
+            const pp = document.createElement('span');
+            pp.className = 'picker-action'; pp.textContent = '📌'; pp.title = 'Fijar mensaje';
+            pp.addEventListener('click', (e) => { e.stopPropagation(); closeReactionPickers(); pinGroupMessage(msg); });
+            picker.appendChild(pp);
+        }
+    }
+    reactionPickerOpenedAt = Date.now();
+    el.appendChild(picker);
+}
+
+document.addEventListener('click', (e) => {
+    if (Date.now() - reactionPickerOpenedAt < 400) return; // ignora el "clic" que sigue a la pulsación larga
+    if (!e.target.closest('.reaction-picker')) closeReactionPickers();
+});
+
+async function toggleReaction(msgId, emoji) {
+    if (!auth.currentUser) return;
+    const uid = auth.currentUser.uid;
+    const msg = allMessages.find(m => m.id === msgId);
+    if (!msg || msg.isDeleted) return;
+    const current = msg.reactions && msg.reactions[uid];
+    try {
+        await db.collection("messages").doc(msgId).update({
+            [`reactions.${uid}`]: current === emoji
+                ? firebase.firestore.FieldValue.delete()   // mismo emoji otra vez = quitar
+                : emoji
+        });
+    } catch (e) {
+        console.error("Error al reaccionar:", e);
+    }
+}
+
+
+// ─── 4. Foto de perfil personalizada (guardada en el propio perfil, sin Storage) ──
+const avatarPreview = document.getElementById('avatar-preview');
+const btnChangeAvatar = document.getElementById('btn-change-avatar');
+const btnRemoveAvatar = document.getElementById('btn-remove-avatar');
+const avatarFileInput = document.getElementById('avatar-file-input');
+
+// Recorta cuadrado y reduce la foto a unos pocos KB para que quepa en Firestore
+function resizeImageToDataUrl(file, size = 128) {
+    return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+            URL.revokeObjectURL(url);
+            const render = (px, quality) => {
+                const c = document.createElement('canvas');
+                c.width = c.height = px;
+                const side = Math.min(img.width, img.height);
+                c.getContext('2d').drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, px, px);
+                return c.toDataURL('image/jpeg', quality);
+            };
+            let out = render(size, 0.8);
+            if (out.length > 40000) out = render(96, 0.6);
+            resolve(out);
+        };
+        img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Imagen no válida')); };
+        img.src = url;
+    });
+}
+
+function setAvatarBusy(busy) {
+    if (btnChangeAvatar) btnChangeAvatar.disabled = busy;
+    if (btnRemoveAvatar) btnRemoveAvatar.disabled = busy;
+}
+
+if (btnEditAlias && avatarPreview) {
+    btnEditAlias.addEventListener('click', () => {
+        avatarPreview.src = getAvatarUrl(currentUserData, '00a884', 200);
+    });
+}
+
+if (btnChangeAvatar && avatarFileInput) {
+    btnChangeAvatar.addEventListener('click', () => avatarFileInput.click());
+
+    avatarFileInput.addEventListener('change', async (e) => {
+        const file = e.target.files[0];
+        avatarFileInput.value = '';
+        if (!file) return;
+        if (!file.type.startsWith('image/')) { alert("Elige un archivo de imagen."); return; }
+
+        setAvatarBusy(true);
+        try {
+            const dataUrl = await resizeImageToDataUrl(file, 128);
+            if (!AVATAR_DATA_RE.test(dataUrl) || dataUrl.length > 45000) throw new Error('Foto demasiado grande');
+            await db.collection("users").doc(auth.currentUser.uid).update({ photoURL: dataUrl });
+            currentUserData.photoURL = dataUrl;
+            avatarPreview.src = dataUrl;
+            showChatScreen();
+        } catch (err) {
+            console.error("Error guardando foto de perfil:", err);
+            alert("No se pudo guardar la foto. Prueba con otra imagen.");
+        } finally {
+            setAvatarBusy(false);
+        }
+    });
+}
+
+if (btnRemoveAvatar) {
+    btnRemoveAvatar.addEventListener('click', async () => {
+        if (!currentUserData || !currentUserData.photoURL) return;
+        setAvatarBusy(true);
+        try {
+            await db.collection("users").doc(auth.currentUser.uid).update({
+                photoURL: firebase.firestore.FieldValue.delete()
+            });
+            delete currentUserData.photoURL;
+            avatarPreview.src = getAvatarUrl(currentUserData, '00a884', 200);
+            showChatScreen();
+        } catch (err) {
+            console.error("Error quitando foto:", err);
+            alert("No se pudo quitar la foto.");
+        } finally {
+            setAvatarBusy(false);
+        }
+    });
+}
+
+
+// ─── 6. Buscar dentro de un chat ───────────────────────────────────────────
+const chatSearchBar = document.getElementById('chat-search-bar');
+const chatSearchInput = document.getElementById('chat-search-input');
+const chatSearchCount = document.getElementById('chat-search-count');
+const btnChatSearch = document.getElementById('btn-chat-search');
+let chatSearchMatches = [];   // ids de mensaje que coinciden, en orden cronológico
+let chatSearchIndex = -1;
+let chatSearchChatUid = null;
+
+// Sin distinguir mayúsculas ni tildes ("cancion" encuentra "canción")
+function normalizeSearchText(s) {
+    return String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+}
+
+function openChatSearch() {
+    if (!activeChatUser) return;
+    chatSearchChatUid = activeChatUser.uid;
+    chatSearchBar.classList.add('active');
+    chatSearchInput.focus();
+    chatSearchInput.select();
+}
+
+function closeChatSearch() {
+    chatSearchBar.classList.remove('active');
+    chatSearchInput.value = '';
+    chatSearchCount.textContent = '';
+    chatSearchMatches = [];
+    chatSearchIndex = -1;
+    chatSearchChatUid = null;
+    chatMessages.querySelectorAll('.search-match, .search-match-current')
+        .forEach(m => m.classList.remove('search-match', 'search-match-current'));
+}
+
+function applyChatSearchHighlight(scrollToCurrent = false) {
+    if (!chatSearchBar || !chatSearchBar.classList.contains('active')) return;
+    if (!activeChatUser || activeChatUser.uid !== chatSearchChatUid) { closeChatSearch(); return; }
+
+    chatMessages.querySelectorAll('.search-match, .search-match-current')
+        .forEach(m => m.classList.remove('search-match', 'search-match-current'));
+
+    const q = normalizeSearchText(chatSearchInput.value.trim());
+    if (!q) { chatSearchMatches = []; chatSearchIndex = -1; chatSearchCount.textContent = ''; return; }
+
+    const visibleIds = Array.from(chatMessages.querySelectorAll('.message')).map(el => el.dataset.id);
+    chatSearchMatches = visibleIds.filter(id => {
+        const m = allMessages.find(x => x.id === id);
+        return m && m.type === 'text' && !m.isDeleted && normalizeSearchText(m.text).includes(q);
+    });
+
+    if (chatSearchMatches.length === 0) { chatSearchIndex = -1; chatSearchCount.textContent = '0'; return; }
+    if (chatSearchIndex < 0 || chatSearchIndex >= chatSearchMatches.length) {
+        chatSearchIndex = chatSearchMatches.length - 1; // empieza por el más reciente
+    }
+
+    chatSearchMatches.forEach((id, i) => {
+        const el = chatMessages.querySelector(`.message[data-id="${id}"]`);
+        if (el) el.classList.add(i === chatSearchIndex ? 'search-match-current' : 'search-match');
+    });
+    chatSearchCount.textContent = `${chatSearchIndex + 1}/${chatSearchMatches.length}`;
+
+    if (scrollToCurrent) {
+        const cur = chatMessages.querySelector(`.message[data-id="${chatSearchMatches[chatSearchIndex]}"]`);
+        if (cur) cur.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+}
+
+function stepChatSearch(dir) {
+    if (chatSearchMatches.length === 0) return;
+    chatSearchIndex = (chatSearchIndex + dir + chatSearchMatches.length) % chatSearchMatches.length;
+    applyChatSearchHighlight(true);
+}
+
+if (btnChatSearch && chatSearchBar) {
+    btnChatSearch.addEventListener('click', () => {
+        if (chatSearchBar.classList.contains('active')) closeChatSearch(); else openChatSearch();
+    });
+    chatSearchInput.addEventListener('input', () => { chatSearchIndex = -1; applyChatSearchHighlight(true); });
+    chatSearchInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); stepChatSearch(e.shiftKey ? 1 : -1); }
+        else if (e.key === 'Escape') closeChatSearch();
+    });
+    document.getElementById('chat-search-prev').addEventListener('click', () => stepChatSearch(-1));
+    document.getElementById('chat-search-next').addEventListener('click', () => stepChatSearch(1));
+    document.getElementById('chat-search-close').addEventListener('click', closeChatSearch);
+}
+
+
+// ─── 7. Modo oscuro / claro ────────────────────────────────────────────────
+const btnThemeToggle = document.getElementById('btn-theme-toggle');
+
+function applyTheme(theme, persist = true) {
+    if (theme === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+    else document.documentElement.removeAttribute('data-theme');
+    if (btnThemeToggle) {
+        btnThemeToggle.classList.toggle('fa-sun', theme === 'dark');
+        btnThemeToggle.classList.toggle('fa-moon', theme !== 'dark');
+    }
+    if (persist) { try { localStorage.setItem('chatsek-theme', theme); } catch (e) { } }
+}
+
+applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light', false);
+if (btnThemeToggle) {
+    btnThemeToggle.addEventListener('click', () => {
+        applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
+    });
+}
+
+
+// ─── 8. Sonidos de notificación ────────────────────────────────────────────
+// Los sonidos se sintetizan con Web Audio: sin archivos externos, sin CSP extra.
+const SOUND_PREFS_KEY = 'chatsek-sound';
+let soundPrefs = { sound: 'ding', volume: 0.6 };
+try {
+    const saved = JSON.parse(localStorage.getItem(SOUND_PREFS_KEY) || 'null');
+    if (saved && typeof saved === 'object') {
+        if (['ding', 'pop', 'bell', 'chime', 'off'].includes(saved.sound)) soundPrefs.sound = saved.sound;
+        if (typeof saved.volume === 'number' && saved.volume >= 0 && saved.volume <= 1) soundPrefs.volume = saved.volume;
+    }
+} catch (e) { }
+
+const SOUND_DEFS = {
+    ding:  [{ f: 880, t: 0, d: 0.22 }, { f: 1320, t: 0.09, d: 0.32 }],
+    pop:   [{ f: 620, t: 0, d: 0.09, type: 'triangle' }, { f: 420, t: 0.05, d: 0.09, type: 'triangle' }],
+    bell:  [{ f: 659, t: 0, d: 0.9 }, { f: 1318, t: 0, d: 0.6 }, { f: 1976, t: 0, d: 0.35 }],
+    chime: [{ f: 784, t: 0, d: 0.22 }, { f: 988, t: 0.14, d: 0.22 }, { f: 1175, t: 0.28, d: 0.4 }]
+};
+
+let notifAudioCtx = null;
+let lastSoundAt = 0;
+
+function getNotifAudioCtx() {
+    if (!notifAudioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return null;
+        notifAudioCtx = new AC();
+    }
+    if (notifAudioCtx.state === 'suspended') notifAudioCtx.resume().catch(() => { });
+    return notifAudioCtx;
+}
+
+// Los navegadores solo dejan sonar audio tras un gesto del usuario: se "desbloquea" en el primero.
+['click', 'touchstart', 'keydown'].forEach(ev =>
+    document.addEventListener(ev, () => getNotifAudioCtx(), { once: true, passive: true }));
+
+function playTone(ctx, { f, t, d, type = 'sine' }, vol) {
+    const start = ctx.currentTime + t;
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(f, start);
+    g.gain.setValueAtTime(0.0001, start);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, vol * 0.4), start + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, start + d);
+    o.connect(g);
+    g.connect(ctx.destination);
+    o.start(start);
+    o.stop(start + d + 0.05);
+}
+
+function playNotificationSound(force = false) {
+    if (soundPrefs.sound === 'off' || soundPrefs.volume <= 0) return;
+    const now = Date.now();
+    if (!force && now - lastSoundAt < 800) return; // evita ráfagas
+    lastSoundAt = now;
+    const ctx = getNotifAudioCtx();
+    const def = SOUND_DEFS[soundPrefs.sound];
+    if (!ctx || !def) return;
+    def.forEach(tone => playTone(ctx, tone, soundPrefs.volume));
+}
+
+function saveSoundPrefs() {
+    try { localStorage.setItem(SOUND_PREFS_KEY, JSON.stringify(soundPrefs)); } catch (e) { }
+}
+
+(function initSoundSettings() {
+    const btn = document.getElementById('btn-sound-settings');
+    const menu = document.getElementById('sound-settings-menu');
+    const vol = document.getElementById('notif-volume');
+    const testBtn = document.getElementById('btn-test-sound');
+    if (!btn || !menu) return;
+
+    const radios = menu.querySelectorAll('input[name="notif-sound"]');
+    radios.forEach(r => { r.checked = (r.value === soundPrefs.sound); });
+    if (vol) vol.value = Math.round(soundPrefs.volume * 100);
+    btn.classList.toggle('fa-bell-slash', soundPrefs.sound === 'off');
+    btn.classList.toggle('fa-bell', soundPrefs.sound !== 'off');
+
+    btn.addEventListener('click', (e) => { e.stopPropagation(); menu.classList.toggle('active'); });
+    document.addEventListener('click', (e) => {
+        if (!menu.contains(e.target) && e.target !== btn) menu.classList.remove('active');
+    });
+
+    radios.forEach(r => r.addEventListener('change', () => {
+        soundPrefs.sound = r.value;
+        saveSoundPrefs();
+        btn.classList.toggle('fa-bell-slash', soundPrefs.sound === 'off');
+        btn.classList.toggle('fa-bell', soundPrefs.sound !== 'off');
+        playNotificationSound(true); // vista previa al elegir
+    }));
+    if (vol) {
+        vol.addEventListener('input', () => { soundPrefs.volume = Number(vol.value) / 100; saveSoundPrefs(); });
+        vol.addEventListener('change', () => playNotificationSound(true));
+    }
+    if (testBtn) testBtn.addEventListener('click', () => playNotificationSound(true));
+})();
+
+
+// ─── Notas de voz en Firestore (sin Storage) ───────────────────────────────
+// Cada audio se guarda en su propio documento de la colección "audios". El mensaje
+// solo lleva el id, así que el historial del chat no descarga audios hasta que se pulsa "Escuchar".
+async function sendAudioNote(blob) {
+    if (!activeChatUser || !auth.currentUser) return;
+    const target = activeChatUser;
+
+    let dataUrl;
+    try {
+        dataUrl = await new Promise((resolve, reject) => {
+            const fr = new FileReader();
+            fr.onload = () => resolve(fr.result);
+            fr.onerror = () => reject(fr.error || new Error('lectura'));
+            fr.readAsDataURL(blob);
+        });
+    } catch (e) {
+        console.error("Error leyendo audio:", e);
+        alert("No se pudo preparar la nota de voz.");
+        return;
+    }
+
+    if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:audio/') || dataUrl.length > 700000) {
+        alert("⚠️ Audio demasiado largo. Máximo 30 segundos.");
+        return;
+    }
+    if (!activeChatUser || activeChatUser.uid !== target.uid) {
+        alert("Cambiaste de chat mientras se preparaba el audio. Vuelve a grabarlo.");
+        return;
+    }
+
+    const audioDoc = {
+        senderId: auth.currentUser.uid,
+        data: dataUrl,
+        createdAt: firebase.firestore.FieldValue.serverTimestamp()
+    };
+    if (target.isGroup) audioDoc.groupId = target.uid; else audioDoc.receiverId = target.uid;
+
+    try {
+        const ref = await db.collection("audios").add(audioDoc);
+        await sendMessage('🎤 Nota de voz', 'audio', false, { audioId: ref.id });
+    } catch (e) {
+        console.error("Error enviando nota de voz:", e);
+        alert("No se pudo enviar la nota de voz." + (e.code === 'permission-denied' ? "\n(Faltan las reglas nuevas de Firestore para 'audios'.)" : ""));
+    }
+}
+
+// Un único reproductor fuera del DOM: la reproducción no se corta cuando el chat se repinta
+const voicePlayer = new Audio();
+let currentPlayingAudioId = null;
+const audioCache = new Map();
+
+function refreshVoiceButtons() {
+    document.querySelectorAll('.voice-play-btn').forEach(b => {
+        const playing = b.dataset.audioId === currentPlayingAudioId && !voicePlayer.paused && !voicePlayer.ended;
+        b.classList.toggle('playing', playing);
+        b.innerHTML = playing ? '<i class="fas fa-pause"></i> Pausar' : '<i class="fas fa-play"></i> Escuchar nota de voz';
+    });
+}
+['play', 'pause', 'ended'].forEach(evName => voicePlayer.addEventListener(evName, refreshVoiceButtons));
+
+async function loadAndPlayAudio(audioId, btn) {
+    if (currentPlayingAudioId === audioId && !voicePlayer.paused) { voicePlayer.pause(); return; }
+    try {
+        let data = audioCache.get(audioId);
+        if (!data) {
+            btn.disabled = true;
+            btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Cargando...';
+            const snap = await db.collection("audios").doc(audioId).get();
+            data = snap.exists ? snap.data().data : null;
+            if (typeof data !== 'string' || !data.startsWith('data:audio/')) throw new Error('Audio no válido');
+            audioCache.set(audioId, data);
+            if (audioCache.size > 10) audioCache.delete(audioCache.keys().next().value);
+        }
+        if (currentPlayingAudioId !== audioId) voicePlayer.src = data;
+        currentPlayingAudioId = audioId;
+        await voicePlayer.play();
+    } catch (e) {
+        console.error("Error reproduciendo audio:", e);
+        alert("No se pudo reproducir la nota de voz.");
+    } finally {
+        btn.disabled = false;
+        refreshVoiceButtons();
+    }
+}
+
+// Los adjuntos (imágenes/archivos) necesitaban Storage: se oculta el clip
+if (attachBtn) attachBtn.style.display = 'none';
+
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+// v3.4.11 · Ojo de contraseña · Atajo de administrador
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ─── Ojo para ver la contraseña en el login ────────────────────────────────
+function setPasswordVisible(visible) {
+    const input = document.getElementById('password');
+    const btn = document.getElementById('toggle-password');
+    if (!input || !btn) return;
+    input.type = visible ? 'text' : 'password';
+    const open = btn.querySelector('.eye-open');
+    const closed = btn.querySelector('.eye-closed');
+    if (open) open.hidden = visible;
+    if (closed) closed.hidden = !visible;
+    const label = visible ? 'Ocultar contraseña' : 'Mostrar contraseña';
+    btn.setAttribute('aria-label', label);
+    btn.title = label;
+}
+
+(function initPasswordToggle() {
+    const input = document.getElementById('password');
+    const btn = document.getElementById('toggle-password');
+    if (!input || !btn) return;
+    // mousedown+preventDefault: pulsar el ojo no le quita el foco al campo
+    btn.addEventListener('mousedown', (e) => e.preventDefault());
+    btn.addEventListener('click', () => {
+        const willShow = input.type === 'password';
+        const pos = input.selectionStart;
+        setPasswordVisible(willShow);
+        input.focus();
+        try { input.setSelectionRange(pos, pos); } catch (e) { /* algunos navegadores no lo permiten */ }
+    });
+})();
+
+// ─── Atajo Ctrl+Mayús+H: abrir/cerrar el panel de administración ───────────
+// Solo funciona dentro del chat y solo para admin / super_admin.
+// En Mac se usa Cmd+Mayús+H.
+document.addEventListener('keydown', (e) => {
+    if (!(e.ctrlKey || e.metaKey) || !e.shiftKey || e.altKey) return;
+    if (e.code !== 'KeyH' && String(e.key).toLowerCase() !== 'h') return;
+    if (!currentUserData || !(currentUserData.role === 'admin' || currentUserData.role === 'super_admin')) return;
+    if (!chatScreen.classList.contains('active')) return;
+    e.preventDefault();
+    if (adminModal.classList.contains('active')) adminModal.classList.remove('active');
+    else btnAdminPanel.click();
+});
+
+
+// ═══════════════ v3.4.15: nuevas funciones ═══════════════
+
+// ─── Panel de emojis y stickers ───
+const EMOJI_SETS = {
+    '😀': ['😀','😃','😄','😁','😆','😅','😂','🤣','😊','🙂','😉','😍','🥰','😘','😋','😜','🤪','😎','🤩','🥳','😏','😴','🤔','🤗','😬','😱','😭','😢','😡','🥺','😇','🤭'],
+    '👍': ['👍','👎','👏','🙌','🙏','💪','👋','🤝','✌️','🤞','👌','🤙','☝️','👀','🧠','❤️','💙','💚','💛','💜','🧡','💔','✨','🔥','⭐','💯','🎉','🎈','🎁'],
+    '🐶': ['🐶','🐱','🐭','🐹','🐰','🦊','🐻','🐼','🐨','🐯','🦁','🐮','🐷','🐸','🐵','🐔','🐧','🐦','🦆','🦉','🦄','🐝','🦋','🐢','🐙','🐬','🐳','🦖'],
+    '⚽': ['⚽','🏀','🏈','⚾','🎾','🏐','🏓','🎮','🎲','🎯','🎨','🎸','🎧','🚲','🛹','🏆','🥇','🍕','🍔','🍟','🌭','🍦','🍩','🍪','🍎','🍌','🍓','🥤']
+};
+const STICKERS = ['🦄','🐶','🐱','🐼','🦊','🐸','🐵','🦁','🐯','🐧','🦖','🐙','⚽','🏀','🎮','🚀','🌈','🍕','🍦','🎂','🎉','🏆','💙','⭐'];
+
+function isEmojiOnly(t) {
+    if (typeof t !== 'string' || !t || t.length > 24) return false;
+    try {
+        if (!/^(?:\p{Extended_Pictographic}|\u200d|\ufe0f|\s)+$/u.test(t)) return false;
+        return (t.match(/\p{Extended_Pictographic}/gu) || []).length <= 3;
+    } catch (e) { return false; }
+}
+
+function insertEmojiInInput(emoji) {
+    const v = messageInput.value;
+    const st = typeof messageInput.selectionStart === 'number' ? messageInput.selectionStart : v.length;
+    const en = typeof messageInput.selectionEnd === 'number' ? messageInput.selectionEnd : st;
+    messageInput.value = v.slice(0, st) + emoji + v.slice(en);
+    try { messageInput.setSelectionRange(st + emoji.length, st + emoji.length); } catch (e) { /* no crítico */ }
+    messageInput.focus();
+    messageInput.dispatchEvent(new Event('input'));
+}
+
+async function sendSticker(emoji) {
+    if (!activeChatUser || editingMessageId || !STICKERS.includes(emoji)) return;
+    await sendMessage(emoji, 'text', false, { sticker: true });
+}
+
+function buildEmojiPanel() {
+    const panel = document.createElement('div');
+    panel.className = 'emoji-picker emoji-panel';
+    const tabs = document.createElement('div');
+    tabs.className = 'emoji-tabs';
+    const grid = document.createElement('div');
+    grid.className = 'emoji-grid';
+    const tabKeys = Object.keys(EMOJI_SETS).concat(['🎭']);
+    function show(key) {
+        Array.from(tabs.children).forEach(b => b.classList.toggle('active', b.dataset.tab === key));
+        grid.innerHTML = '';
+        grid.classList.toggle('stickers', key === '🎭');
+        const list = key === '🎭' ? STICKERS : EMOJI_SETS[key];
+        list.forEach(emoji => {
+            const span = document.createElement('span');
+            span.className = key === '🎭' ? 'sticker-item' : 'emoji-item';
+            span.textContent = emoji;
+            span.addEventListener('click', () => {
+                if (key === '🎭') {
+                    sendSticker(emoji);
+                    if (emojiPicker) { emojiPicker.remove(); emojiPicker = null; }
+                } else {
+                    insertEmojiInInput(emoji);
+                }
+            });
+            grid.appendChild(span);
+        });
+    }
+    tabKeys.forEach(k => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.dataset.tab = k; b.textContent = k;
+        b.title = k === '🎭' ? 'Stickers' : 'Emojis';
+        b.addEventListener('click', () => show(k));
+        tabs.appendChild(b);
+    });
+    panel.appendChild(tabs); panel.appendChild(grid);
+    show(tabKeys[0]);
+    return panel;
+}
+
+// ─── Animación de reacciones ───
+const reactionSnapshot = new Map();
+function spawnReactionBurst(el, emoji) {
+    const box = document.createElement('span');
+    box.className = 'reaction-burst';
+    for (let i = 0; i < 6; i++) {
+        const s = document.createElement('span');
+        s.textContent = emoji;
+        s.style.setProperty('--dx', (Math.random() * 70 - 35).toFixed(0) + 'px');
+        s.style.setProperty('--dy', (-(45 + Math.random() * 45)).toFixed(0) + 'px');
+        s.style.animationDelay = (i * 70) + 'ms';
+        box.appendChild(s);
+    }
+    el.appendChild(box);
+    setTimeout(() => { if (box.parentNode) box.remove(); }, 1500);
+}
+
+// ─── Responder (botón del selector y deslizando) ───
+function replyPreviewText(msg) {
+    if (msg.type === 'audio') return '🎵 Nota de voz';
+    if (msg.type === 'call') return '📞 Llamada';
+    if (msg.type === 'image') return '🖼️ Imagen';
+    if (msg.type === 'file') return '📎 Archivo';
+    if (msg.type === 'poll') return String(msg.text || '📊 Encuesta').slice(0, 200);
+    return String(msg.text || '').slice(0, 200);
+}
+function startReplyTo(msg) {
+    if (!activeChatUser || !msg || msg.isDeleted) return;
+    const isMine = msg.senderId === auth.currentUser.uid;
+    let name = 'Tú';
+    if (!isMine) {
+        name = activeChatUser.isGroup
+            ? ((allUsers.find(u => u.uid === msg.senderId) || {}).name || 'Alguien')
+            : getDisplayName(activeChatUser);
+    }
+    prepareReply(msg.id, name, replyPreviewText(msg));
+}
+function attachSwipeToReply(el, msg) {
+    if (msg.isDeleted || msg.type === 'call') return;
+    const hint = document.createElement('span');
+    hint.className = 'swipe-reply-hint';
+    hint.innerHTML = '<i class="fas fa-reply"></i>';
+    el.appendChild(hint);
+    let sx = 0, sy = 0, dx = 0, mode = null, tracking = false;
+    el.addEventListener('touchstart', (e) => {
+        const t = e.touches[0];
+        sx = t.clientX; sy = t.clientY; dx = 0; mode = null; tracking = true;
+        el.classList.remove('swipe-release');
+    }, { passive: true });
+    el.addEventListener('touchmove', (e) => {
+        if (!tracking) return;
+        const t = e.touches[0];
+        const mx = t.clientX - sx, my = t.clientY - sy;
+        if (mode === null && (Math.abs(mx) > 8 || Math.abs(my) > 8)) {
+            // Solo cuenta si el gesto es claramente horizontal y hacia la derecha (si no, es scroll)
+            mode = (mx > 0 && Math.abs(mx) > Math.abs(my) * 1.5) ? 'h' : 'v';
+        }
+        if (mode !== 'h') return;
+        dx = Math.min(mx, 80);
+        el.style.transform = 'translateX(' + dx + 'px)';
+        hint.style.opacity = String(Math.min(dx / 60, 1));
+    }, { passive: true });
+    const finish = () => {
+        if (!tracking) return;
+        tracking = false;
+        const fire = mode === 'h' && dx >= 60;
+        el.classList.add('swipe-release');
+        el.style.transform = '';
+        hint.style.opacity = '0';
+        if (fire) {
+            if (navigator.vibrate) { try { navigator.vibrate(15); } catch (e) { /* no crítico */ } }
+            startReplyTo(msg);
+        }
+    };
+    el.addEventListener('touchend', finish);
+    el.addEventListener('touchcancel', finish);
+}
+
+// ─── Mensaje fijado en grupos ───
+function canPinInActiveGroup() {
+    if (!activeChatUser || !activeChatUser.isGroup || !currentUserData) return false;
+    return activeChatUser.createdBy === auth.currentUser.uid ||
+        ['admin', 'super_admin'].includes(currentUserData.role);
+}
+async function pinGroupMessage(msg) {
+    if (!canPinInActiveGroup() || !msg || msg.type !== 'text') return;
+    const sender = allUsers.find(u => u.uid === msg.senderId);
+    try {
+        await db.collection("groups").doc(activeChatUser.uid).update({
+            pinnedMessage: {
+                id: msg.id,
+                text: String(msg.text || '').slice(0, 200),
+                senderName: sender ? sender.name : 'Alguien'
+            }
+        });
+    } catch (e) {
+        console.error("Error al fijar el mensaje:", e);
+        alert("No se pudo fijar el mensaje: " + e.message);
+    }
+}
+async function unpinGroupMessage() {
+    if (!canPinInActiveGroup()) return;
+    try {
+        await db.collection("groups").doc(activeChatUser.uid).update({
+            pinnedMessage: firebase.firestore.FieldValue.delete()
+        });
+    } catch (e) {
+        console.error("Error al quitar el mensaje fijado:", e);
+    }
+}
+function renderPinnedBar() {
+    const bar = document.getElementById('pinned-bar');
+    if (!bar) return;
+    const pm = activeChatUser && activeChatUser.isGroup && activeChatUser.pinnedMessage;
+    if (!pm || !pm.text) { bar.style.display = 'none'; return; }
+    bar.style.display = 'flex';
+    document.getElementById('pinned-text').textContent = (pm.senderName ? pm.senderName + ': ' : '') + pm.text;
+    document.getElementById('pinned-unpin').style.display = canPinInActiveGroup() ? '' : 'none';
+}
+(function setupPinnedBar() {
+    const bar = document.getElementById('pinned-bar');
+    if (!bar) return;
+    document.getElementById('pinned-unpin').addEventListener('click', (e) => { e.stopPropagation(); unpinGroupMessage(); });
+    document.getElementById('pinned-text').addEventListener('click', () => {
+        const pm = activeChatUser && activeChatUser.pinnedMessage;
+        if (!pm) return;
+        const target = Array.from(chatMessages.querySelectorAll('.message')).find(m => m.dataset.id === pm.id);
+        if (target) {
+            target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+            target.classList.add('flash-msg');
+            setTimeout(() => target.classList.remove('flash-msg'), 1600);
+        }
+    });
+})();
+
+// ─── Fondo del chat y color de las burbujas (cada persona elige el suyo; se guarda en este dispositivo) ───
+const LOOK_KEY = 'chatsek-look';
+const BG_CHOICES = [['none', 'Normal'], ['balls', '⚽'], ['stars', '⭐'], ['clouds', '☁️'], ['hearts', '💙'], ['dots', '•••'], ['xmas', '🎄']];
+const SIZE_CHOICES = [['small', 'A', 12], ['normal', 'A', 15], ['large', 'A', 19]];
+const BUBBLE_CHOICES = [['blue', '#42A5F5'], ['green', '#2e9e5b'], ['purple', '#8559d6'], ['pink', '#e0568a'], ['orange', '#e8832a'], ['teal', '#1f9d94'], ['xmas', '#c0392b']];
+function loadLook() {
+    try {
+        const raw = localStorage.getItem(LOOK_KEY);
+        const v = JSON.parse(raw || '{}');
+        // v3.4.20: en Navidad, quien nunca ha elegido nada ve el chat navideño
+        if (!raw && typeof isChristmasSeason === 'function' && isChristmasSeason()) return { bg: 'xmas', bubble: 'xmas', size: 'normal' };
+        return {
+            bg: BG_CHOICES.some(b => b[0] === v.bg) ? v.bg : 'none',
+            bubble: BUBBLE_CHOICES.some(b => b[0] === v.bubble) ? v.bubble : 'blue',
+            size: SIZE_CHOICES.some(b => b[0] === v.size) ? v.size : 'normal'
+        };
+    } catch (e) { return { bg: 'none', bubble: 'blue', size: 'normal' }; }
+}
+function saveLook(look) { try { localStorage.setItem(LOOK_KEY, JSON.stringify(look)); } catch (e) { /* sin almacenamiento: se aplica solo esta sesión */ } }
+function applyLook(look) {
+    document.documentElement.setAttribute('data-chatbg', look.bg);
+    document.documentElement.setAttribute('data-bubble', look.bubble);
+    document.documentElement.setAttribute('data-fontsize', look.size || 'normal');
+    document.querySelectorAll('#size-options button').forEach(b => b.classList.toggle('selected', b.dataset.value === (look.size || 'normal')));
+    document.querySelectorAll('#bg-options button').forEach(b => b.classList.toggle('selected', b.dataset.value === look.bg));
+    document.querySelectorAll('#bubble-options button').forEach(b => b.classList.toggle('selected', b.dataset.value === look.bubble));
+}
+(function setupLookSettings() {
+    const bgBox = document.getElementById('bg-options');
+    const buBox = document.getElementById('bubble-options');
+    const szBox = document.getElementById('size-options');
+    let look = loadLook();
+    if (szBox) SIZE_CHOICES.forEach(([val, label, px]) => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.dataset.value = val; b.textContent = label; b.className = 'look-size-btn';
+        b.title = val === 'small' ? 'Letra pequeña' : (val === 'large' ? 'Letra grande' : 'Letra normal');
+        b.style.fontSize = px + 'px';
+        b.addEventListener('click', () => { look = Object.assign({}, look, { size: val }); saveLook(look); applyLook(look); });
+        szBox.appendChild(b);
+    });
+    if (bgBox) BG_CHOICES.forEach(([val, label]) => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.dataset.value = val; b.textContent = label; b.className = 'look-bg-btn';
+        b.addEventListener('click', () => { look = Object.assign({}, look, { bg: val }); saveLook(look); applyLook(look); });
+        bgBox.appendChild(b);
+    });
+    if (buBox) BUBBLE_CHOICES.forEach(([val, color]) => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.dataset.value = val; b.className = 'look-bubble-btn';
+        b.style.background = color; b.title = val;
+        b.addEventListener('click', () => { look = Object.assign({}, look, { bubble: val }); saveLook(look); applyLook(look); });
+        buBox.appendChild(b);
+    });
+    applyLook(look);
+})();
+
+
+// ═══════════════ v3.4.16: actividad, control parental y más ═══════════════
+
+const DAY_NAMES = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
+const MONTH_SHORT = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+
+function dateKey(d) {
+    d = d || new Date();
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+function formatDuration(sec) {
+    sec = Math.max(0, Math.round(sec));
+    if (sec === 0) return '0 min';
+    if (sec < 60) return '<1 min';
+    const m = Math.round(sec / 60), h = Math.floor(m / 60), r = m % 60;
+    if (h === 0) return m + ' min';
+    return r ? (h + ' h ' + r + ' min') : (h + ' h');
+}
+function formatLimit(min) {
+    if (typeof min !== 'number') return 'Sin límite';
+    if (min <= 0) return 'Sin tiempo';
+    return formatDuration(min * 60);
+}
+function timeToMin(hhmm) {
+    if (typeof hhmm !== 'string') return null;
+    const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm);
+    if (!m) return null;
+    const h = Number(m[1]), mi = Number(m[2]);
+    if (h > 23 || mi > 59) return null;
+    return h * 60 + mi;
+}
+function mkEl(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+}
+function getUserById(uid) {
+    if (currentUserData && currentUserData.uid === uid) return currentUserData;
+    return allUsers.find(u => u.uid === uid) || null;
+}
+function showToast(text, ms) {
+    let t = document.getElementById('app-toast');
+    if (!t) { t = document.createElement('div'); t.id = 'app-toast'; document.body.appendChild(t); }
+    t.textContent = text;
+    t.classList.add('show');
+    clearTimeout(t._hideTimer);
+    t._hideTimer = setTimeout(() => t.classList.remove('show'), ms || 3000);
+}
+
+// ─── Tiempo de uso: cada minuto con el chat a la vista se suma a la ficha del día ───
+let lastUsageTick = 0;
+let usageTodaySeconds = 0;
+let usageTodayKey = dateKey();
+
+async function trackUsage() {
+    if (!auth.currentUser || parentalLocked) { lastUsageTick = 0; return; }
+    const now = Date.now();
+    // La primera vez (o tras un hueco, p. ej. pestaña oculta) solo se marca el punto de partida
+    if (!lastUsageTick || now - lastUsageTick > 90000) { lastUsageTick = now; return; }
+    const elapsed = Math.min(Math.round((now - lastUsageTick) / 1000), 90);
+    lastUsageTick = now;
+    if (elapsed <= 0) return;
+    const key = dateKey();
+    if (key !== usageTodayKey) { usageTodayKey = key; usageTodaySeconds = 0; }
+    usageTodaySeconds += elapsed;
+    try {
+        await db.collection('usage').doc(auth.currentUser.uid + '_' + key).set({
+            uid: auth.currentUser.uid,
+            date: key,
+            seconds: firebase.firestore.FieldValue.increment(elapsed)
+        }, { merge: true });
+    } catch (e) {
+        console.warn('No se pudo guardar el tiempo de uso:', e.message);
+    }
+    checkParentalLimits();
+}
+
+// ─── Control parental: aplicación en la cuenta del niño ───
+let parentalData = null;
+let parentalLocked = false;
+let parentalTimer = null;
+let parentalUnsub = null;       // v3.4.18: escucha en directo los cambios que hace el SuperAdmin (sin esperar)
+let myRequestUnsub = null;      // v3.4.18: escucha si su solicitud de más tiempo sigue pendiente
+let myTimeRequestPending = false;
+let parentalWarnedKey = '';
+const TIME_WARNING_SECONDS = 15 * 60; // aviso "te quedan 15 minutos"
+
+function applyParentalSnapshot(snap) {
+    // Un dato "viejo" guardado en el dispositivo que dice "no existe" no sirve: se espera al del servidor
+    if (snap && snap.metadata && snap.metadata.fromCache && !snap.exists) return;
+    parentalData = snap && snap.exists ? snap.data() : null;
+    checkParentalLimits();
+}
+async function refreshParental() {
+    if (!auth.currentUser) return;
+    try {
+        const pd = await getDocRetry(db.collection('parental').doc(auth.currentUser.uid));
+        parentalData = pd.exists ? pd.data() : null;
+    } catch (e) {
+        console.warn('No se pudo leer el control parental:', e.message);
+    }
+    checkParentalLimits();
+}
+async function startParentalWatch() {
+    stopParentalWatch();
+    if (!auth.currentUser || !currentUserData || currentUserData.role === 'super_admin') return;
+    const uid = auth.currentUser.uid;
+    usageTodayKey = dateKey();
+    usageTodaySeconds = 0;
+    try {
+        const ud = await db.collection('usage').doc(uid + '_' + usageTodayKey).get();
+        if (ud.exists) usageTodaySeconds = ud.data().seconds || 0;
+    } catch (e) { /* sin dato previo */ }
+    await refreshParental();
+    if (!auth.currentUser) return;
+    parentalTimer = setInterval(refreshParental, 30000); // red de seguridad; lo normal es el aviso en directo de abajo
+    try {
+        parentalUnsub = db.collection('parental').doc(uid).onSnapshot(applyParentalSnapshot, (e) => console.warn('Control parental en directo:', e.message));
+    } catch (e) { /* queda el sondeo cada 30 s */ }
+    try {
+        myRequestUnsub = db.collection('timeRequests').doc(uid).onSnapshot((snap) => {
+            myTimeRequestPending = !!(snap && snap.exists);
+            refreshRequestButtons();
+        }, (e) => console.warn('Solicitud de tiempo:', e.message));
+    } catch (e) { /* sin estado de la solicitud */ }
+}
+function stopParentalWatch() {
+    clearInterval(parentalTimer);
+    parentalTimer = null;
+    if (parentalUnsub) { try { parentalUnsub(); } catch (e) { } parentalUnsub = null; }
+    if (myRequestUnsub) { try { myRequestUnsub(); } catch (e) { } myRequestUnsub = null; }
+    myTimeRequestPending = false;
+    parentalData = null;
+    hideTimeWarning();
+    hideParentalLock();
+}
+function checkParentalLimits() {
+    if (!auth.currentUser || !currentUserData || currentUserData.role === 'super_admin') { hideParentalLock(); hideTimeWarning(); return; }
+    if (!parentalData || parentalData.enabled === false) { hideParentalLock(); hideTimeWarning(); return; }
+    const now = new Date();
+    const key = dateKey(now);
+    if (key !== usageTodayKey) { usageTodayKey = key; usageTodaySeconds = 0; }
+    const mins = now.getHours() * 60 + now.getMinutes();
+    const from = timeToMin(parentalData.from), to = timeToMin(parentalData.to);
+    if (from !== null && to !== null && (mins < from || mins >= to)) {
+        hideTimeWarning();
+        showParentalLock('window');
+        return;
+    }
+    const limit = parentalData.limits ? parentalData.limits[String(now.getDay())] : undefined;
+    if (typeof limit === 'number') {
+        const left = limit * 60 - usageTodaySeconds;
+        if (left <= 0) { hideTimeWarning(); showParentalLock('time'); return; }
+        if (left <= TIME_WARNING_SECONDS) {
+            const wk = key + '|' + limit; // si le amplían o reducen el tiempo, vuelve a avisar
+            if (parentalWarnedKey !== wk) { parentalWarnedKey = wk; showTimeWarning(left); }
+            else if (timeWarningVisible()) updateTimeWarningText(left);
+        } else {
+            hideTimeWarning();
+        }
+    } else {
+        hideTimeWarning();
+    }
+    hideParentalLock();
+}
+function showParentalLock(reason) {
+    parentalLocked = true;
+    lastUsageTick = 0;
+    let el = document.getElementById('parental-lock');
+    if (!el) {
+        el = document.createElement('div');
+        el.id = 'parental-lock';
+        el.innerHTML = '<div class="parental-lock-card"><div class="pl-icon"></div><h2 class="pl-title"></h2><p class="pl-text"></p>' +
+            '<button type="button" class="btn-login pl-request time-request-btn"></button>' +
+            '<button type="button" class="btn-secondary pl-retry">Volver a comprobar</button>' +
+            '<button type="button" class="btn-secondary pl-logout">Cerrar sesión</button></div>';
+        document.body.appendChild(el);
+        el.querySelector('.pl-retry').addEventListener('click', () => { refreshParental(); });
+        el.querySelector('.pl-logout').addEventListener('click', () => { btnLogout.click(); });
+        el.querySelector('.pl-request').addEventListener('click', (ev) => onTimeRequestClick(ev.currentTarget.dataset.reason || 'time', ev.currentTarget));
+    }
+    const icon = el.querySelector('.pl-icon'), title = el.querySelector('.pl-title'), text = el.querySelector('.pl-text');
+    el.querySelector('.pl-request').dataset.reason = reason === 'window' ? 'window' : 'time';
+    if (reason === 'window') {
+        icon.textContent = '🌙';
+        title.textContent = 'Ahora no es hora de chatear';
+        text.textContent = 'Puedes usar el chat de ' + parentalData.from + ' a ' + parentalData.to + '.';
+    } else {
+        icon.textContent = '⏰';
+        title.textContent = 'Se acabó el tiempo de hoy';
+        text.textContent = 'Ya has usado todo tu tiempo de chat de hoy. ¡Mañana podrás volver!';
+    }
+    el.style.display = 'flex';
+    refreshRequestButtons();
+}
+function hideParentalLock() {
+    parentalLocked = false;
+    const el = document.getElementById('parental-lock');
+    if (el) el.style.display = 'none';
+}
+
+// ─── v3.4.18: aviso de "te quedan 15 minutos" y solicitud de más tiempo ───
+function ensureTimeWarning() {
+    let el = document.getElementById('time-warning');
+    if (!el) {
+        el = document.createElement('div');
+        el.id = 'time-warning';
+        el.innerHTML = '<button type="button" class="tw-close" title="Cerrar">✕</button><div class="tw-text"></div>' +
+            '<button type="button" class="btn-login tw-request time-request-btn"></button>';
+        document.body.appendChild(el);
+        el.querySelector('.tw-close').addEventListener('click', hideTimeWarning);
+        el.querySelector('.tw-request').addEventListener('click', (ev) => onTimeRequestClick('warning', ev.currentTarget));
+    }
+    return el;
+}
+function timeWarningText(leftSeconds) {
+    const m = Math.max(1, Math.ceil(leftSeconds / 60));
+    return '⏳ Te quedan ' + m + (m === 1 ? ' minuto' : ' minutos') + ' de uso';
+}
+function showTimeWarning(leftSeconds) {
+    const el = ensureTimeWarning();
+    el.querySelector('.tw-text').textContent = timeWarningText(leftSeconds);
+    el.style.display = 'flex';
+    refreshRequestButtons();
+    try { playNotificationSound(true); } catch (e) { }
+}
+function updateTimeWarningText(leftSeconds) {
+    const el = document.getElementById('time-warning');
+    if (el) el.querySelector('.tw-text').textContent = timeWarningText(leftSeconds);
+}
+function timeWarningVisible() {
+    const el = document.getElementById('time-warning');
+    return !!el && el.style.display !== 'none';
+}
+function hideTimeWarning() {
+    const el = document.getElementById('time-warning');
+    if (el) el.style.display = 'none';
+}
+function refreshRequestButtons() {
+    document.querySelectorAll('.time-request-btn').forEach((b) => {
+        if (myTimeRequestPending) {
+            b.textContent = '✅ SOLICITUD ENVIADA CON ÉXITO';
+            b.disabled = true;
+            b.classList.add('sent');
+        } else {
+            b.textContent = '⏱️ Solicitar más tiempo';
+            b.disabled = false;
+            b.classList.remove('sent');
+        }
+    });
+}
+async function sendTimeRequest(reason) {
+    const write = db.collection('timeRequests').doc(auth.currentUser.uid).set({
+        uid: auth.currentUser.uid,
+        name: String((currentUserData && currentUserData.name) || '').slice(0, 80),
+        reason: reason,
+        createdAt: firebase.firestore.FieldValue.serverTimestamp()
+    });
+    // Si en 10 segundos el servidor no confirma, se avisa (la solicitud se enviará sola cuando vuelva la conexión)
+    await Promise.race([write, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 10000))]);
+}
+async function onTimeRequestClick(reason, btn) {
+    if (!auth.currentUser || myTimeRequestPending) return;
+    btn.disabled = true;
+    btn.textContent = 'Enviando…';
+    try {
+        await sendTimeRequest(reason);
+        myTimeRequestPending = true;
+    } catch (e) {
+        showToast('No se pudo enviar la solicitud. Comprueba tu internet e inténtalo otra vez.', 4000);
+    }
+    refreshRequestButtons();
+}
+
+// ─── Contraseña del control parental (se guarda solo un resumen cifrado, nunca la contraseña) ───
+function bytesToHex(b) { return Array.from(b).map(x => x.toString(16).padStart(2, '0')).join(''); }
+function hexToBytes(h) {
+    const a = new Uint8Array(h.length / 2);
+    for (let i = 0; i < a.length; i++) a[i] = parseInt(h.substr(i * 2, 2), 16);
+    return a;
+}
+async function hashParentalPassword(pw, saltHex) {
+    if (!(window.crypto && window.crypto.subtle)) throw new Error('Tu navegador no permite crear contraseñas seguras aquí.');
+    const key = await window.crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveBits']);
+    const bits = await window.crypto.subtle.deriveBits(
+        { name: 'PBKDF2', salt: hexToBytes(saltHex), iterations: 100000, hash: 'SHA-256' }, key, 256);
+    return bytesToHex(new Uint8Array(bits));
+}
+// v3.4.18: cada persona con control parental tiene SU PROPIA contraseña (parentalSettings/{uid}).
+// La contraseña única antigua (parentalSettings/main) solo se usa para quitar el control a quien ya lo tenía antes.
+async function createParentalPassword(uid, pw) {
+    const salt = bytesToHex(window.crypto.getRandomValues(new Uint8Array(16)));
+    const hash = await hashParentalPassword(pw, salt);
+    await db.collection('parentalSettings').doc(uid).set({
+        salt: salt, hash: hash, iterations: 100000,
+        createdAt: firebase.firestore.FieldValue.serverTimestamp()
+    });
+}
+async function verifyParentalPassword(uid, pw) {
+    let d = await getDocRetry(db.collection('parentalSettings').doc(uid));
+    if (!d.exists) d = await getDocRetry(db.collection('parentalSettings').doc('main')); // contraseña antigua compartida
+    if (!d.exists) return false;
+    const v = d.data();
+    return (await hashParentalPassword(pw, v.salt)) === v.hash;
+}
+
+// ─── Panel de administración con pestañas (la de Actividad es solo para el SuperAdmin) ───
+const activityState = { view: 'list', uid: null, timer: null, ui: null, data: null };
+
+// v3.4.17: si Firebase dice "client is offline" (corte momentáneo, pestaña dormida...), se reintenta solo
+let FIRESTORE_RETRY_MS = 1200;
+function isOfflineError(e) { return !!e && (e.code === 'unavailable' || /offline/i.test(String(e.message || ''))); }
+async function getDocRetry(ref, tries) {
+    tries = tries || 3;
+    for (let i = 1; ; i++) {
+        try { return await ref.get(); }
+        catch (e) {
+            if (!isOfflineError(e) || i >= tries) throw e;
+            await new Promise(r => setTimeout(r, FIRESTORE_RETRY_MS));
+        }
+    }
+}
+function activityErrorText(e) {
+    if (e && e.code === 'permission-denied') return 'Faltan permisos: comprueba que has publicado las reglas nuevas de Firestore (las de la versión 3.4.16 o posterior).';
+    if (isOfflineError(e)) return 'Ahora mismo no hay conexión con la base de datos. Comprueba tu internet y pulsa Reintentar. Si sigue igual, recarga la página con Ctrl + F5.';
+    return 'No se pudo cargar la actividad: ' + ((e && e.message) || e);
+}
+function showActivityError(e, retryFn) {
+    const root = document.getElementById('activity-content');
+    root.innerHTML = '';
+    root.appendChild(mkEl('div', 'activity-error', activityErrorText(e)));
+    const b = mkEl('button', 'btn-login', 'Reintentar');
+    b.type = 'button';
+    b.addEventListener('click', retryFn);
+    root.appendChild(b);
+}
+
+function isSuperAdminNow() { return !!(currentUserData && currentUserData.role === 'super_admin'); }
+
+function prepareAdminTabs() {
+    const b = document.getElementById('admin-tab-activity-btn');
+    if (b) b.style.display = isSuperAdminNow() ? '' : 'none';
+    showAdminTab('users');
+}
+function showAdminTab(tab) {
+    if (tab === 'activity' && !isSuperAdminNow()) tab = 'users';
+    document.querySelectorAll('#admin-tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+    document.getElementById('admin-tab-users').style.display = tab === 'users' ? '' : 'none';
+    document.getElementById('admin-tab-activity').style.display = tab === 'activity' ? '' : 'none';
+    if (tab === 'activity') showActivityList(); else stopActivityRefresh();
+}
+document.querySelectorAll('#admin-tabs button').forEach(b => b.addEventListener('click', () => showAdminTab(b.dataset.tab)));
+closeAdminModal.addEventListener('click', stopActivityRefresh);
+
+function startActivityRefresh() {
+    stopActivityRefresh();
+    activityState.timer = setInterval(() => {
+        if (!adminModal.classList.contains('active')) return;
+        if (activityState.view === 'list') { showActivityList(true); return; }
+        const u = activityState.ui;
+        // No se refresca el detalle mientras se está escribiendo en algún formulario
+        if (activityState.uid && u && !u.customOpen && !u.windowOpen && !u.removeOpen && !u.creatingPw) showActivityDetail(activityState.uid, true);
+    }, 60000);
+}
+function stopActivityRefresh() {
+    clearInterval(activityState.timer);
+    activityState.timer = null;
+}
+
+async function showActivityList(quiet) {
+    activityState.view = 'list';
+    activityState.uid = null;
+    const root = document.getElementById('activity-content');
+    if (!quiet || !root.firstChild) root.innerHTML = '<div class="activity-loading">Cargando…</div>';
+    startActivityRefresh();
+    try {
+        const today = dateKey();
+        const [usageSnap, parSnap] = await Promise.all([
+            db.collection('usage').where('date', '==', today).get(),
+            db.collection('parental').get()
+        ]);
+        if (activityState.view !== 'list') return;
+        const secs = {};
+        usageSnap.forEach(d => { const v = d.data(); if (v && v.uid) secs[v.uid] = v.seconds || 0; });
+        const guarded = new Set();
+        parSnap.forEach(d => { if (d.data().enabled !== false) guarded.add(d.id); });
+
+        const people = [];
+        const seen = new Set();
+        [currentUserData].concat(allUsers).forEach(u => { if (u && !seen.has(u.uid)) { seen.add(u.uid); people.push(u); } });
+        people.sort((a, b) => ((secs[b.uid] || 0) - (secs[a.uid] || 0)) || String(a.name).localeCompare(String(b.name)));
+
+        root.innerHTML = '';
+        const now = new Date();
+        const head = mkEl('div', 'activity-head');
+        head.appendChild(mkEl('span', 'activity-head-title', 'Tiempo de uso de hoy'));
+        head.appendChild(mkEl('span', 'activity-head-date', DAY_NAMES[now.getDay()] + ' ' + now.getDate() + ' ' + MONTH_SHORT[now.getMonth()]));
+        root.appendChild(head);
+        const list = mkEl('div', 'activity-list');
+        people.forEach(u => {
+            const row = mkEl('div', 'activity-row');
+            row.tabIndex = 0;
+            const left = mkEl('div', 'activity-name');
+            const img = document.createElement('img');
+            img.className = 'activity-avatar';
+            img.alt = '';
+            img.src = getAvatarUrl(u, 'random', 40);
+            left.appendChild(img);
+            left.appendChild(mkEl('span', 'activity-name-text', u.name));
+            if (guarded.has(u.uid)) { const s = mkEl('span', 'activity-shield', '🛡️'); s.title = 'Control parental activo'; left.appendChild(s); }
+            if (timeRequests[u.uid]) { const rq = mkEl('span', 'activity-request', '⏱️ pide tiempo'); left.appendChild(rq); }
+            row.appendChild(left);
+            row.appendChild(mkEl('div', 'activity-time', formatDuration(secs[u.uid] || 0)));
+            const open = () => showActivityDetail(u.uid);
+            row.addEventListener('click', open);
+            row.addEventListener('keydown', (e) => { if (e.key === 'Enter') open(); });
+            list.appendChild(row);
+        });
+        root.appendChild(list);
+        if ((usageSnap.metadata && usageSnap.metadata.fromCache) || (parSnap.metadata && parSnap.metadata.fromCache)) {
+            root.insertBefore(mkEl('div', 'activity-warning', '⚠️ Datos guardados en este dispositivo: no hay conexión con el servidor, puede no estar al día.'), list);
+        }
+    } catch (e) {
+        showActivityError(e, () => showActivityList());
+    }
+}
+
+function defaultActivityUi() {
+    return { weekday: new Date().getDay(), customOpen: false, windowOpen: false, removeOpen: false, creatingPw: false, msg: '' };
+}
+async function showActivityDetail(uid, quiet) {
+    activityState.view = 'detail';
+    activityState.uid = uid;
+    const root = document.getElementById('activity-content');
+    if (!quiet) root.innerHTML = '<div class="activity-loading">Cargando…</div>';
+    startActivityRefresh();
+    try {
+        const [uSnap, pDoc] = await Promise.all([
+            db.collection('usage').where('uid', '==', uid).get(),
+            getDocRetry(db.collection('parental').doc(uid))
+        ]);
+        if (activityState.view !== 'detail' || activityState.uid !== uid) return;
+        const byDate = {};
+        uSnap.forEach(d => { const v = d.data(); if (v && v.date) byDate[v.date] = v.seconds || 0; });
+        activityState.ui = (quiet && activityState.ui) ? activityState.ui : defaultActivityUi();
+        activityState.data = { byDate: byDate, parental: pDoc.exists ? pDoc.data() : null };
+        renderActivityDetail();
+        if (uSnap.metadata && uSnap.metadata.fromCache) {
+            const w2 = mkEl('div', 'activity-warning', '⚠️ Datos guardados en este dispositivo: no hay conexión con el servidor, puede no estar al día.');
+            root.insertBefore(w2, root.firstChild);
+        }
+    } catch (e) {
+        showActivityError(e, () => showActivityDetail(uid));
+    }
+}
+
+function renderActivityDetail() {
+    const root = document.getElementById('activity-content');
+    root.innerHTML = '';
+    const uid = activityState.uid;
+    const user = getUserById(uid) || { name: 'Usuario' };
+    const byDate = activityState.data.byDate;
+    const parental = activityState.data.parental;
+
+    const back = mkEl('button', 'activity-back', '← Volver a la lista');
+    back.type = 'button';
+    back.addEventListener('click', () => showActivityList());
+    root.appendChild(back);
+
+    const card = mkEl('div', 'activity-card');
+    card.appendChild(mkEl('h3', 'activity-username', user.name));
+    if (timeRequests[uid]) card.appendChild(mkEl('div', 'activity-request-note', '⏱️ ' + user.name + ' ' + (REQUEST_REASONS[timeRequests[uid].reason] || 'pide más tiempo') + '. Al cambiarle el tiempo o el horario, la solicitud desaparece.'));
+    renderParentalSection(card, uid, parental, byDate);
+
+    const today = new Date();
+    const days = mkEl('div', 'activity-days');
+    for (let i = 0; i < 14; i++) {
+        const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
+        const secs = byDate[dateKey(d)] || 0;
+        const lim = (parental && parental.enabled !== false && parental.limits) ? parental.limits[String(d.getDay())] : undefined;
+        const row = mkEl('div', 'activity-day-row' + (typeof lim === 'number' && secs > lim * 60 ? ' over' : ''));
+        const label = mkEl('span', 'activity-day-label', DAY_NAMES[d.getDay()] + ' ' + d.getDate() + ' ');
+        label.appendChild(mkEl('small', '', MONTH_SHORT[d.getMonth()] + (i === 0 ? ' · hoy' : '')));
+        row.appendChild(label);
+        row.appendChild(mkEl('span', 'activity-day-time', formatDuration(secs)));
+        days.appendChild(row);
+    }
+    card.appendChild(days);
+    root.appendChild(card);
+}
+
+// v3.4.18: al guardar, la pantalla se actualiza AL INSTANTE y el guardado va por detrás (si falla, se vuelve a lo real)
+async function saveParentalFields(uid, fields) {
+    const d = activityState.data;
+    if (d && d.parental) {
+        const p = Object.assign({}, d.parental, { limits: Object.assign({}, d.parental.limits || {}) });
+        Object.keys(fields).forEach((k) => {
+            if (k.indexOf('limits.') === 0) p.limits[k.slice(7)] = fields[k]; else p[k] = fields[k];
+        });
+        d.parental = p;
+        renderActivityDetail();
+    }
+    try {
+        await db.collection('parental').doc(uid).update(Object.assign({ updatedAt: firebase.firestore.FieldValue.serverTimestamp() }, fields));
+    } catch (e) {
+        await showActivityDetail(uid, true).catch(() => { });
+        throw e;
+    }
+    clearTimeRequest(uid); // al darle tiempo, su solicitud queda atendida y desaparece
+}
+async function enableParental(uid) {
+    const limits = {};
+    for (let i = 0; i < 7; i++) limits[String(i)] = 60;
+    const data = { enabled: true, limits: limits, from: '08:00', to: '21:00' };
+    activityState.ui = defaultActivityUi();
+    if (activityState.data) activityState.data.parental = Object.assign({}, data);
+    renderActivityDetail();
+    try {
+        await db.collection('parental').doc(uid).set(Object.assign({ updatedAt: firebase.firestore.FieldValue.serverTimestamp() }, data));
+    } catch (e) {
+        await showActivityDetail(uid, true).catch(() => { });
+        throw e;
+    }
+}
+function onParentalButtonClick(uid) {
+    // Cada persona necesita su propia contraseña: siempre se pide crearla al activar
+    activityState.ui.creatingPw = true;
+    activityState.ui.msg = '';
+    renderActivityDetail();
+}
+
+// ─── v3.4.18: solicitudes de más tiempo (las ve y atiende solo el SuperAdmin) ───
+let timeRequestsUnsub = null;
+let timeRequestsReady = false;
+const timeRequests = {};
+const REQUEST_REASONS = {
+    time: 'se ha quedado sin tiempo y pide más',
+    window: 'quiere chatear fuera de su horario',
+    warning: 'está a punto de quedarse sin tiempo y pide más'
+};
+function requestMillis(r) { return r && r.createdAt && typeof r.createdAt.toMillis === 'function' ? r.createdAt.toMillis() : 0; }
+function requestName(uid) {
+    const u = getUserById(uid);
+    return (u && u.name) || (timeRequests[uid] && timeRequests[uid].name) || 'Alguien';
+}
+function startTimeRequestsWatch() {
+    stopTimeRequestsWatch();
+    if (!isSuperAdminNow()) return;
+    timeRequestsReady = false;
+    try {
+        timeRequestsUnsub = db.collection('timeRequests').onSnapshot((snap) => {
+            snap.docChanges().forEach((c) => {
+                if (c.type === 'removed') { delete timeRequests[c.doc.id]; return; }
+                const isNew = !timeRequests[c.doc.id];
+                timeRequests[c.doc.id] = c.doc.data();
+                if (isNew && timeRequestsReady) {
+                    try { playNotificationSound(true); } catch (e) { }
+                    showToast('⏱️ ' + requestName(c.doc.id) + ' pide más tiempo', 5000);
+                }
+            });
+            timeRequestsReady = true;
+            renderTimeRequests();
+        }, (e) => console.warn('Solicitudes de tiempo:', e.message));
+    } catch (e) { console.warn('Solicitudes de tiempo:', e.message); }
+}
+function stopTimeRequestsWatch() {
+    if (timeRequestsUnsub) { try { timeRequestsUnsub(); } catch (e) { } timeRequestsUnsub = null; }
+    Object.keys(timeRequests).forEach((k) => delete timeRequests[k]);
+    timeRequestsReady = false;
+    renderTimeRequests();
+}
+function updateActivityTabBadge() {
+    const b = document.getElementById('admin-tab-activity-btn');
+    if (!b) return;
+    const n = Object.keys(timeRequests).length;
+    b.textContent = '⏱️ Actividad' + (n ? ' (' + n + ')' : '');
+}
+function renderTimeRequests() {
+    updateActivityTabBadge();
+    // Si se está viendo la ficha de ese usuario, su aviso de solicitud aparece/desaparece al momento
+    try {
+        const au = activityState.uid, ui = activityState.ui;
+        if (activityState.view === 'detail' && au && activityState.data && adminModal.classList.contains('active')) {
+            const has = !!document.querySelector('.activity-request-note');
+            if (has && !timeRequests[au]) { document.querySelector('.activity-request-note').remove(); }
+            else if (!has && timeRequests[au] && ui && !ui.customOpen && !ui.windowOpen && !ui.removeOpen && !ui.creatingPw) renderActivityDetail();
+        }
+    } catch (e) { /* solo adorno */ }
+    const ids = Object.keys(timeRequests).sort((a, b) => requestMillis(timeRequests[a]) - requestMillis(timeRequests[b]));
+    let box = document.getElementById('time-requests');
+    if (!isSuperAdminNow() || ids.length === 0) { if (box) { box.innerHTML = ''; box.style.display = 'none'; } return; }
+    if (!box) { box = document.createElement('div'); box.id = 'time-requests'; document.body.appendChild(box); }
+    box.innerHTML = '';
+    box.style.display = 'flex';
+    ids.forEach((uid) => {
+        const r = timeRequests[uid];
+        const item = mkEl('div', 'time-request-item');
+        item.tabIndex = 0;
+        const body = mkEl('div', 'tr-body');
+        const line = mkEl('div', 'tr-line');
+        line.appendChild(mkEl('strong', 'tr-name', requestName(uid)));
+        line.appendChild(mkEl('span', 'tr-text', ' ' + (REQUEST_REASONS[r.reason] || 'pide más tiempo')));
+        body.appendChild(line);
+        body.appendChild(mkEl('div', 'tr-hint', 'Toca aquí para darle tiempo'));
+        const x = mkEl('button', 'tr-dismiss', '✕');
+        x.type = 'button'; x.title = 'Descartar';
+        x.addEventListener('click', (e) => { e.stopPropagation(); dismissTimeRequest(uid); });
+        item.addEventListener('click', () => openTimeRequest(uid));
+        item.addEventListener('keydown', (e) => { if (e.key === 'Enter') openTimeRequest(uid); });
+        item.appendChild(body); item.appendChild(x);
+        box.appendChild(item);
+    });
+}
+function openTimeRequest(uid) {
+    if (!adminModal.classList.contains('active')) btnAdminPanel.click();
+    showAdminTab('activity');
+    showActivityDetail(uid);
+}
+function dismissTimeRequest(uid) {
+    db.collection('timeRequests').doc(uid).delete().catch((e) => console.warn('No se pudo descartar:', e.message));
+}
+function clearTimeRequest(uid) {
+    if (!timeRequests[uid]) return;
+    dismissTimeRequest(uid);
+}
+
+function renderParentalSection(container, uid, parental, byDate) {
+    const ui = activityState.ui;
+    const sec = mkEl('div', 'parental-section');
+    const enabled = !!(parental && parental.enabled !== false);
+
+    if (!enabled) {
+        if (ui.creatingPw) {
+            const pname = (getUserById(uid) || { name: 'este usuario' }).name;
+            sec.appendChild(mkEl('h4', 'parental-title', 'Crea la contraseña de control parental de ' + pname));
+            sec.appendChild(mkEl('p', 'parental-help', 'Cada persona tiene la suya. La necesitarás para quitarle el control parental a ' + pname + '. Guárdala bien.'));
+            const p1 = mkEl('input'); p1.type = 'password'; p1.placeholder = 'Contraseña (mínimo 4 caracteres)'; p1.autocomplete = 'new-password';
+            const p2 = mkEl('input'); p2.type = 'password'; p2.placeholder = 'Repite la contraseña'; p2.autocomplete = 'new-password';
+            const msg = mkEl('div', 'parental-msg');
+            const ok = mkEl('button', 'btn-login parental-btn', 'Guardar y activar'); ok.type = 'button';
+            const cancel = mkEl('button', 'btn-secondary parental-btn', 'Cancelar'); cancel.type = 'button';
+            ok.addEventListener('click', async () => {
+                if (p1.value.length < 4) { msg.textContent = 'La contraseña debe tener al menos 4 caracteres.'; return; }
+                if (p1.value !== p2.value) { msg.textContent = 'Las contraseñas no coinciden.'; return; }
+                try {
+                    ok.disabled = true;
+                    await createParentalPassword(uid, p1.value);
+                    await enableParental(uid);
+                } catch (e) { ok.disabled = false; msg.textContent = 'Error: ' + e.message; }
+            });
+            cancel.addEventListener('click', () => { ui.creatingPw = false; renderActivityDetail(); });
+            [p1, p2, msg, ok, cancel].forEach(n => sec.appendChild(n));
+        } else {
+            const b = mkEl('button', 'btn-login parental-btn', '🛡️ Control parental');
+            b.type = 'button';
+            b.addEventListener('click', () => onParentalButtonClick(uid));
+            sec.appendChild(b);
+            if (ui.msg) sec.appendChild(mkEl('div', 'parental-msg', ui.msg));
+        }
+        container.appendChild(sec);
+        return;
+    }
+
+    const wd = ui.weekday;
+    const limitRaw = parental.limits ? parental.limits[String(wd)] : undefined;
+    sec.appendChild(mkEl('div', 'parental-active', '🛡️ Control parental activo'));
+
+    // Días de la semana (lunes primero)
+    const chips = mkEl('div', 'parental-days');
+    [[1, 'L'], [2, 'M'], [3, 'X'], [4, 'J'], [5, 'V'], [6, 'S'], [0, 'D']].forEach(([d, l]) => {
+        const c = mkEl('button', 'parental-day' + (d === wd ? ' selected' : ''), l);
+        c.type = 'button'; c.title = DAY_NAMES[d];
+        c.addEventListener('click', () => { ui.weekday = d; renderActivityDetail(); });
+        chips.appendChild(c);
+    });
+    sec.appendChild(chips);
+
+    // Tiempo de ese día, en grande
+    const big = mkEl('div', 'parental-big', DAY_NAMES[wd] + ': ' + formatLimit(limitRaw));
+    sec.appendChild(big);
+    if (wd === new Date().getDay()) {
+        sec.appendChild(mkEl('div', 'parental-used', 'Hoy ha usado ' + formatDuration(byDate[dateKey()] || 0) +
+            (typeof limitRaw === 'number' ? ' de ' + formatLimit(limitRaw) : '')));
+    }
+    const dn = DAY_NAMES[wd].toLowerCase();
+    sec.appendChild(mkEl('div', 'parental-help', 'Se repite todos los ' + (dn.endsWith('s') ? dn : dn + 's') + '.'));
+
+    // Barra de media hora en media hora
+    const slider = mkEl('input', 'parental-slider');
+    slider.type = 'range'; slider.min = '0'; slider.max = '480'; slider.step = '30';
+    slider.value = String(Math.min(480, Math.round((typeof limitRaw === 'number' ? limitRaw : 0) / 30) * 30));
+    slider.addEventListener('input', () => { big.textContent = DAY_NAMES[wd] + ': ' + formatLimit(Number(slider.value)); });
+    slider.addEventListener('change', async () => {
+        try { await saveParentalFields(uid, { ['limits.' + wd]: Number(slider.value) }); }
+        catch (e) { ui.msg = 'Error: ' + e.message; renderActivityDetail(); }
+    });
+    sec.appendChild(slider);
+    const scale = mkEl('div', 'parental-scale');
+    ['0', '1 h', '2 h', '3 h', '4 h', '5 h', '6 h', '7 h', '8 h'].forEach(t => scale.appendChild(mkEl('span', '', t)));
+    sec.appendChild(scale);
+
+    // Personalizar tiempo (p. ej. 24 min)
+    const cBtn = mkEl('button', 'btn-secondary parental-btn', '⏱️ Personalizar tiempo');
+    cBtn.type = 'button';
+    cBtn.addEventListener('click', () => { ui.customOpen = !ui.customOpen; renderActivityDetail(); });
+    sec.appendChild(cBtn);
+    if (ui.customOpen) {
+        const row = mkEl('div', 'parental-inline');
+        const n = mkEl('input'); n.type = 'number'; n.min = '0'; n.max = '1440'; n.step = '1';
+        n.placeholder = 'Minutos (ej. 24)'; n.value = typeof limitRaw === 'number' ? String(limitRaw) : '';
+        const ok = mkEl('button', 'btn-login', 'Guardar'); ok.type = 'button';
+        const msg = mkEl('div', 'parental-msg');
+        ok.addEventListener('click', async () => {
+            const v = Number(n.value);
+            if (n.value === '' || !Number.isInteger(v) || v < 0 || v > 1440) { msg.textContent = 'Escribe un número de minutos entre 0 y 1440.'; return; }
+            try { ui.customOpen = false; await saveParentalFields(uid, { ['limits.' + wd]: v }); }
+            catch (e) { ui.msg = 'Error: ' + e.message; renderActivityDetail(); }
+        });
+        row.appendChild(n); row.appendChild(ok);
+        sec.appendChild(row); sec.appendChild(msg);
+    }
+
+    // Hora a la que puede estar
+    const wBtn = mkEl('button', 'btn-secondary parental-btn', '🕐 Hora a la que puede estar');
+    wBtn.type = 'button';
+    wBtn.addEventListener('click', () => { ui.windowOpen = !ui.windowOpen; renderActivityDetail(); });
+    sec.appendChild(wBtn);
+    sec.appendChild(mkEl('div', 'parental-used', 'Ahora: de ' + (parental.from || '--:--') + ' a ' + (parental.to || '--:--') + ' (todos los días)'));
+    if (ui.windowOpen) {
+        const row = mkEl('div', 'parental-inline');
+        const f = mkEl('input'); f.type = 'time'; f.value = parental.from || '08:00';
+        const t = mkEl('input'); t.type = 'time'; t.value = parental.to || '21:00';
+        const ok = mkEl('button', 'btn-login', 'Guardar'); ok.type = 'button';
+        const msg = mkEl('div', 'parental-msg');
+        ok.addEventListener('click', async () => {
+            const a = timeToMin(f.value), b = timeToMin(t.value);
+            if (a === null || b === null) { msg.textContent = 'Elige las dos horas.'; return; }
+            if (a >= b) { msg.textContent = 'La hora de inicio debe ser antes que la de fin.'; return; }
+            try { ui.windowOpen = false; await saveParentalFields(uid, { from: f.value, to: t.value }); }
+            catch (e) { ui.msg = 'Error: ' + e.message; renderActivityDetail(); }
+        });
+        row.appendChild(f); row.appendChild(mkEl('span', 'parental-to', 'a')); row.appendChild(t); row.appendChild(ok);
+        sec.appendChild(row); sec.appendChild(msg);
+    }
+
+    if (ui.msg) sec.appendChild(mkEl('div', 'parental-msg', ui.msg));
+
+    // Quitar control parental (pide la contraseña)
+    const rBtn = mkEl('button', 'parental-remove', '🛑 Quitar control parental');
+    rBtn.type = 'button';
+    rBtn.addEventListener('click', () => { ui.removeOpen = !ui.removeOpen; renderActivityDetail(); });
+    sec.appendChild(rBtn);
+    if (ui.removeOpen) {
+        const row = mkEl('div', 'parental-inline');
+        const pw = mkEl('input'); pw.type = 'password'; pw.placeholder = 'Contraseña de control parental de esta persona'; pw.autocomplete = 'off';
+        const ok = mkEl('button', 'parental-remove', 'Confirmar'); ok.type = 'button';
+        const msg = mkEl('div', 'parental-msg');
+        ok.addEventListener('click', async () => {
+            try {
+                ok.disabled = true;
+                if (!(await verifyParentalPassword(uid, pw.value))) { ok.disabled = false; msg.textContent = 'Contraseña incorrecta.'; return; }
+                await db.collection('parental').doc(uid).delete();
+                try { await db.collection('parentalSettings').doc(uid).delete(); } catch (e2) { /* sin contraseña propia (cuenta antigua) */ }
+                clearTimeRequest(uid);
+                activityState.ui = defaultActivityUi();
+                await showActivityDetail(uid, true);
+            } catch (e) { ok.disabled = false; msg.textContent = 'Error: ' + e.message; }
+        });
+        row.appendChild(pw); row.appendChild(ok);
+        sec.appendChild(row); sec.appendChild(msg);
+    }
+    container.appendChild(sec);
+}
+
+// ─── Nº5 Encuestas en grupos ───
+const pollBtn = document.getElementById('poll-btn');
+const pollModal = document.getElementById('poll-modal');
+function updatePollButton() {
+    if (pollBtn) pollBtn.style.display = (activeChatUser && activeChatUser.isGroup) ? '' : 'none';
+}
+if (pollBtn && pollModal) {
+    pollBtn.addEventListener('click', () => {
+        if (!activeChatUser || !activeChatUser.isGroup) return;
+        pollModal.querySelectorAll('input').forEach(i => { i.value = ''; });
+        document.getElementById('poll-error').textContent = '';
+        pollModal.classList.add('active');
+        document.getElementById('poll-question').focus();
+    });
+    document.getElementById('close-poll-modal').addEventListener('click', () => pollModal.classList.remove('active'));
+    document.getElementById('btn-send-poll').addEventListener('click', sendPoll);
+}
+async function sendPoll() {
+    const q = document.getElementById('poll-question').value.trim();
+    const opts = Array.from(pollModal.querySelectorAll('.poll-option-input')).map(i => i.value.trim()).filter(Boolean);
+    const err = document.getElementById('poll-error');
+    if (!q) { err.textContent = 'Escribe la pregunta.'; return; }
+    if (opts.length < 2) { err.textContent = 'Pon al menos 2 opciones.'; return; }
+    if (hasProfanity([q].concat(opts).join(' '))) { pollModal.classList.remove('active'); applyStrike(); return; }
+    pollModal.classList.remove('active');
+    await sendMessage('📊 ' + q, 'poll', false, { poll: { question: q, options: opts.slice(0, 4) } });
+}
+function buildPollBox(box, msg) {
+    const opts = msg.poll.options.slice(0, 4).map(String);
+    const votes = msg.votes || {};
+    const myUid = auth.currentUser.uid;
+    const counts = opts.map(() => 0);
+    let total = 0;
+    Object.values(votes).forEach(v => { if (Number.isInteger(v) && v >= 0 && v < opts.length) { counts[v]++; total++; } });
+    box.querySelector('.poll-q').textContent = '📊 ' + String(msg.poll.question || '');
+    const list = box.querySelector('.poll-opts');
+    opts.forEach((label, i) => {
+        const pct = total ? Math.round(counts[i] * 100 / total) : 0;
+        const b = mkEl('button', 'poll-opt' + (votes[myUid] === i ? ' mine' : ''));
+        b.type = 'button';
+        const bar = mkEl('span', 'poll-bar'); bar.style.width = pct + '%';
+        b.appendChild(bar);
+        b.appendChild(mkEl('span', 'poll-label', label));
+        b.appendChild(mkEl('span', 'poll-count', counts[i] + (total ? ' · ' + pct + '%' : '')));
+        b.addEventListener('click', () => votePoll(msg.id, i));
+        list.appendChild(b);
+    });
+    box.querySelector('.poll-total').textContent = total + (total === 1 ? ' voto' : ' votos') + ' · toca otra vez tu opción para quitar el voto';
+}
+async function votePoll(msgId, idx) {
+    if (!auth.currentUser || parentalLocked) return;
+    const msg = allMessages.find(m => m.id === msgId);
+    if (!msg || msg.isDeleted || !msg.poll) return;
+    const uid = auth.currentUser.uid;
+    const current = msg.votes && msg.votes[uid];
+    try {
+        await db.collection('messages').doc(msgId).update({
+            ['votes.' + uid]: current === idx ? firebase.firestore.FieldValue.delete() : idx
+        });
+    } catch (e) {
+        console.error('Error al votar:', e);
+    }
+}
+
+// ─── Nº10 Reenviar mensajes ───
+const forwardModal = document.getElementById('forward-modal');
+let forwardingMsg = null;
+function openForwardModal(msg) {
+    if (!forwardModal) return;
+    forwardingMsg = msg;
+    document.getElementById('forward-search').value = '';
+    renderForwardList('');
+    forwardModal.classList.add('active');
+}
+function renderForwardList(filter) {
+    const list = document.getElementById('forward-list');
+    list.innerHTML = '';
+    const f = String(filter || '').toLowerCase();
+    const entities = allGroups.concat(allUsers.filter(u => u.disabled !== true));
+    entities.filter(e => !f || String(e.name).toLowerCase().includes(f)).forEach(e => {
+        const row = mkEl('div', 'forward-item');
+        const img = document.createElement('img');
+        img.alt = '';
+        img.src = e.isGroup ? 'https://ui-avatars.com/api/?name=' + encodeURIComponent(e.name) + '&background=6366f1&color=fff' : getAvatarUrl(e, 'random', 40);
+        row.appendChild(img);
+        row.appendChild(mkEl('span', 'forward-name', e.isGroup ? e.name : getDisplayName(e)));
+        if (e.isGroup) row.appendChild(mkEl('span', 'forward-tag', 'Grupo'));
+        row.addEventListener('click', () => forwardMessageTo(e));
+        list.appendChild(row);
+    });
+    if (!list.firstChild) list.appendChild(mkEl('div', 'forward-empty', 'No hay chats que coincidan.'));
+}
+async function forwardMessageTo(entity) {
+    const msg = forwardingMsg;
+    if (!msg || parentalLocked || !auth.currentUser) return;
+    const now = new Date();
+    const data = {
+        senderId: auth.currentUser.uid,
+        text: msg.text,
+        type: 'text',
+        audioOnly: false,
+        time: String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0'),
+        timestamp: firebase.firestore.FieldValue.serverTimestamp(),
+        readBy: [auth.currentUser.uid]
+    };
+    if (msg.sticker === true && STICKERS.includes(msg.text)) data.sticker = true; else data.forwarded = true;
+    if (entity.isGroup) data.groupId = entity.uid; else data.receiverId = entity.uid;
+    try {
+        await db.collection('messages').add(data);
+        forwardModal.classList.remove('active');
+        forwardingMsg = null;
+        showToast('➡️ Mensaje reenviado a ' + (entity.isGroup ? entity.name : getDisplayName(entity)));
+    } catch (e) {
+        console.error('Error al reenviar:', e);
+        alert('No se pudo reenviar el mensaje: ' + e.message);
+    }
+}
+if (forwardModal) {
+    document.getElementById('close-forward-modal').addEventListener('click', () => forwardModal.classList.remove('active'));
+    document.getElementById('forward-search').addEventListener('input', (e) => renderForwardList(e.target.value));
+}
+
+// ─── Nº7 Confeti (felicidades, cumpleaños...) ───
+const CONFETTI_RE = /(felicidades|feliz cumple|cumplea[ñn]os|enhorabuena|felicitaciones|feliz navidad|felices fiestas|feliz a[ñn]o|buenas fiestas)/i;
+const confettiSeen = new Set();
+function checkConfetti(list) {
+    let fire = false;
+    const now = Date.now();
+    list.forEach(m => {
+        if (confettiSeen.has(m.id)) return;
+        if (typeof m.scheduledFor === 'number' && m.scheduledFor > now) return; // programado: aún no ha salido
+        confettiSeen.add(m.id);
+        if (m.isDeleted || m.type !== 'text' || !CONFETTI_RE.test(String(m.text || ''))) return;
+        const ts = (m.timestamp && typeof m.timestamp.toMillis === 'function') ? m.timestamp.toMillis() : now;
+        if (now - ts < 30000) fire = true;   // solo mensajes recién llegados, no el historial
+    });
+    if (fire) fireConfetti();
+}
+function fireConfetti() {
+    try { if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return; } catch (e) { /* sigue */ }
+    let layer = document.getElementById('confetti-layer');
+    if (!layer) { layer = document.createElement('div'); layer.id = 'confetti-layer'; document.body.appendChild(layer); }
+    const colors = ['#42A5F5', '#1E88E5', '#f43f5e', '#facc15', '#22c55e', '#a78bfa', '#fb923c'];
+    for (let i = 0; i < 60; i++) {
+        const p = document.createElement('span');
+        p.className = 'confetti-piece';
+        p.style.left = (Math.random() * 100) + 'vw';
+        p.style.background = colors[i % colors.length];
+        p.style.animationDuration = (2.2 + Math.random() * 1.6).toFixed(2) + 's';
+        p.style.animationDelay = (Math.random() * 0.6).toFixed(2) + 's';
+        p.style.setProperty('--drift', (Math.random() * 160 - 80).toFixed(0) + 'px');
+        p.style.transform = 'rotate(' + Math.round(Math.random() * 360) + 'deg)';
+        layer.appendChild(p);
+    }
+    setTimeout(() => { layer.innerHTML = ''; }, 4500);
+}
+
+// ─── Nº12 Aviso de "Sin conexión" ───
+(function setupOfflineBanner() {
+    let hideTimer = null;
+    function getBanner() {
+        let b = document.getElementById('offline-banner');
+        if (!b) { b = document.createElement('div'); b.id = 'offline-banner'; document.body.appendChild(b); }
+        return b;
+    }
+    function showOffline() {
+        const b = getBanner();
+        clearTimeout(hideTimer);
+        b.className = 'offline';
+        b.textContent = '📡 Sin conexión. Reintentando…';
+        b.style.display = 'block';
+    }
+    function showBack() {
+        const b = getBanner();
+        clearTimeout(hideTimer);
+        b.className = 'online';
+        b.textContent = '✅ Conexión recuperada';
+        b.style.display = 'block';
+        hideTimer = setTimeout(() => { b.style.display = 'none'; }, 2500);
+    }
+    window.addEventListener('offline', showOffline);
+    window.addEventListener('online', showBack);
+    if (navigator.onLine === false) showOffline();
+})();
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+// v3.4.20: borradores, mensajes programados, juegos, cumpleaños y Navidad
+// ═══════════════════════════════════════════════════════════════════════════
+
+function pad2(n) { return String(n).padStart(2, '0'); }
+function refreshContactsKeepFilter() {
+    try {
+        const f = document.getElementById('contact-search-input');
+        renderContacts(f ? f.value.trim().toLowerCase() : '');
+    } catch (e) { /* solo adorno */ }
+}
+
+// ───── Borradores: lo que escribes y no envías se guarda por chat ─────
+const DRAFTS_PREFIX = 'chatsek-drafts-';
+let draftsCache = null;
+let draftsOwner = null;
+let draftRestoring = false;
+let lastActivatedChatUid = null;
+
+function draftsKey() { return DRAFTS_PREFIX + (auth.currentUser ? auth.currentUser.uid : 'anon'); }
+function loadDrafts() {
+    const k = draftsKey();
+    if (draftsCache && draftsOwner === k) return draftsCache;
+    draftsOwner = k;
+    try {
+        const v = JSON.parse(localStorage.getItem(k) || '{}');
+        draftsCache = (v && typeof v === 'object' && !Array.isArray(v)) ? v : {};
+    } catch (e) { draftsCache = {}; }
+    return draftsCache;
+}
+function persistDrafts() { try { localStorage.setItem(draftsKey(), JSON.stringify(draftsCache || {})); } catch (e) { /* sin almacenamiento */ } }
+function getDraft(chatUid) {
+    const d = loadDrafts()[chatUid];
+    return (typeof d === 'string' && d.trim()) ? d : '';
+}
+function setDraft(chatUid, text) {
+    const d = loadDrafts();
+    if (text && text.trim()) d[chatUid] = String(text).slice(0, 5000); else delete d[chatUid];
+    persistDrafts();
+}
+messageInput.addEventListener('input', () => {
+    if (!activeChatUser || editingMessageId || draftRestoring) return;
+    setDraft(activeChatUser.uid, messageInput.value);
+});
+
+// Se llama cada vez que se abre un chat (desde la lista o desde otro sitio)
+function onChatActivated(entity) {
+    if (!entity) return;
+    const prevUid = lastActivatedChatUid;
+    lastActivatedChatUid = entity.uid;
+    if (prevUid !== entity.uid && !editingMessageId) {
+        draftRestoring = true;
+        try {
+            messageInput.value = getDraft(entity.uid);
+            messageInput.dispatchEvent(new Event('input'));
+        } finally { draftRestoring = false; }
+    }
+    updatePlusMenu();
+    if (prevUid && prevUid !== entity.uid && getDraft(prevUid)) refreshContactsKeepFilter();
+}
+
+// ───── Menú "+" (juegos y mensajes programados) ─────
+const plusBtn = document.getElementById('plus-btn');
+const plusMenu = document.getElementById('plus-menu');
+function updatePlusMenu() {
+    const g = document.getElementById('plus-game');
+    if (g) g.style.display = (activeChatUser && !activeChatUser.isGroup) ? '' : 'none';
+}
+function closePlusMenu() { if (plusMenu) plusMenu.classList.remove('active'); }
+if (plusBtn && plusMenu) {
+    plusBtn.addEventListener('click', (e) => { e.stopPropagation(); updatePlusMenu(); plusMenu.classList.toggle('active'); });
+    plusMenu.addEventListener('click', (e) => e.stopPropagation());
+    document.addEventListener('click', closePlusMenu);
+}
+
+// ───── Mensajes programados ─────
+const SCHEDULE_MAX_DAYS = 30;
+const SCHEDULE_MAX_PENDING = 10;
+const scheduleModal = document.getElementById('schedule-modal');
+let scheduleTarget = 0;
+
+function formatWhen(ms) {
+    const d = new Date(ms), now = new Date();
+    const hhmm = pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    const dayStart = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+    const diffDays = Math.round((dayStart(d) - dayStart(now)) / 86400000);
+    if (diffDays === 0) return 'hoy a las ' + hhmm;
+    if (diffDays === 1) return 'mañana a las ' + hhmm;
+    return DAY_NAMES[d.getDay()].toLowerCase() + ' ' + d.getDate() + ' ' + MONTH_SHORT[d.getMonth()] + ' a las ' + hhmm;
+}
+function toLocalInputValue(ms) {
+    const d = new Date(ms);
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + 'T' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+}
+function scheduleQuickOptions(nowMs) {
+    const now = new Date(nowMs);
+    const at = (dayOffset, h, m) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + dayOffset, h, m, 0, 0).getTime();
+    const inOneHour = new Date(nowMs + 3600000);
+    const opts = [{ label: 'Dentro de 1 hora (' + pad2(inOneHour.getHours()) + ':' + pad2(inOneHour.getMinutes()) + ')', ms: nowMs + 3600000 }];
+    if (at(0, 20, 0) > nowMs + 300000) opts.push({ label: 'Esta noche (20:00)', ms: at(0, 20, 0) });
+    opts.push({ label: 'Mañana (08:00)', ms: at(1, 8, 0) });
+    opts.push({ label: 'Mañana (16:00)', ms: at(1, 16, 0) });
+    return opts;
+}
+function countPendingScheduled() {
+    const me = auth.currentUser && auth.currentUser.uid;
+    const n = Date.now();
+    return allMessages.filter(m => m.senderId === me && typeof m.scheduledFor === 'number' && m.scheduledFor > n && !m.isDeleted).length;
+}
+function openScheduleModal() {
+    closePlusMenu();
+    if (!activeChatUser || !scheduleModal) return;
+    if (editingMessageId) { showToast('Termina de editar el mensaje primero', 3000); return; }
+    const text = messageInput.value.trim();
+    if (!text) { showToast('✍️ Escribe primero el mensaje y luego pulsa ⏰ Programar', 3500); messageInput.focus(); return; }
+    scheduleTarget = 0;
+    document.getElementById('schedule-preview').textContent = text.length > 140 ? text.slice(0, 140) + '…' : text;
+    document.getElementById('schedule-msg').textContent = '';
+    const box = document.getElementById('schedule-options');
+    box.innerHTML = '';
+    scheduleQuickOptions(Date.now()).forEach(o => {
+        const b = mkEl('button', 'schedule-chip', o.label);
+        b.type = 'button';
+        b.dataset.ms = String(o.ms);
+        b.addEventListener('click', () => {
+            scheduleTarget = o.ms;
+            box.querySelectorAll('.schedule-chip').forEach(x => x.classList.toggle('selected', x === b));
+            document.getElementById('schedule-custom').value = '';
+        });
+        box.appendChild(b);
+    });
+    const custom = document.getElementById('schedule-custom');
+    custom.value = '';
+    custom.min = toLocalInputValue(Date.now() + 60000);
+    custom.max = toLocalInputValue(Date.now() + SCHEDULE_MAX_DAYS * 86400000);
+    scheduleModal.classList.add('active');
+}
+async function confirmSchedule() {
+    const msgEl = document.getElementById('schedule-msg');
+    const custom = document.getElementById('schedule-custom');
+    let ms = scheduleTarget;
+    if (custom.value) ms = new Date(custom.value).getTime();
+    const now = Date.now();
+    if (!ms || isNaN(ms)) { msgEl.textContent = 'Elige cuándo se enviará.'; return; }
+    if (ms < now + 60000) { msgEl.textContent = 'Elige una hora que aún no haya pasado (al menos 1 minuto desde ahora).'; return; }
+    if (ms > now + SCHEDULE_MAX_DAYS * 86400000) { msgEl.textContent = 'Solo se puede programar hasta dentro de ' + SCHEDULE_MAX_DAYS + ' días.'; return; }
+    if (countPendingScheduled() >= SCHEDULE_MAX_PENDING) { msgEl.textContent = 'Ya tienes ' + SCHEDULE_MAX_PENDING + ' mensajes programados. Espera a que salgan o cancela alguno.'; return; }
+    const d = new Date(ms);
+    scheduleModal.classList.remove('active');
+    await sendMessage(null, 'text', false, {
+        scheduledFor: ms,
+        timestamp: firebase.firestore.Timestamp.fromMillis(ms),
+        time: pad2(d.getHours()) + ':' + pad2(d.getMinutes())
+    });
+    if (messageInput.value.trim() === '') showToast('⏰ Mensaje programado para ' + formatWhen(ms), 4000);
+}
+window.cancelScheduled = async function (msgId) {
+    if (!confirm('¿Cancelar este mensaje programado? No se enviará.')) return;
+    try { await db.collection('messages').doc(msgId).update({ isDeleted: true, text: '' }); showToast('Mensaje programado cancelado', 2500); }
+    catch (e) { console.error('Error al cancelar:', e); showToast('No se pudo cancelar. Inténtalo otra vez.', 3000); }
+};
+function appendScheduledTag(el, msg, isMine) {
+    if (!isMine || msg.isDeleted || typeof msg.scheduledFor !== 'number' || msg.scheduledFor <= Date.now()) return;
+    const tag = mkEl('div', 'sched-tag');
+    tag.appendChild(mkEl('span', '', '⏰ Se enviará ' + formatWhen(msg.scheduledFor)));
+    const b = mkEl('button', 'sched-cancel', 'Cancelar');
+    b.type = 'button';
+    b.addEventListener('click', (e) => { e.stopPropagation(); window.cancelScheduled(msg.id); });
+    tag.appendChild(b);
+    el.insertBefore(tag, el.firstChild);
+}
+(function setupScheduleUi() {
+    const b = document.getElementById('plus-schedule');
+    if (b) b.addEventListener('click', openScheduleModal);
+    const close = document.getElementById('close-schedule-modal');
+    if (close) close.addEventListener('click', () => scheduleModal.classList.remove('active'));
+    const ok = document.getElementById('schedule-confirm');
+    if (ok) ok.addEventListener('click', confirmSchedule);
+    const custom = document.getElementById('schedule-custom');
+    if (custom) custom.addEventListener('input', () => {
+        if (custom.value) document.querySelectorAll('#schedule-options .schedule-chip').forEach(x => x.classList.remove('selected'));
+    });
+    if (scheduleModal) scheduleModal.addEventListener('click', (e) => { if (e.target === scheduleModal) scheduleModal.classList.remove('active'); });
+})();
+
+// ───── Juegos: tres en raya y piedra, papel o tijera ─────
+const gameModal = document.getElementById('game-modal');
+const gameStatusSeen = new Map();
+const TTT_LINES = [[0, 1, 2], [3, 4, 5], [6, 7, 8], [0, 3, 6], [1, 4, 7], [2, 5, 8], [0, 4, 8], [2, 4, 6]];
+const RPS_ICONS = { r: '✊', p: '✋', s: '✌️' };
+const RPS_NAMES = { r: 'Piedra', p: 'Papel', s: 'Tijera' };
+
+function nameOfUid(uid) {
+    if (auth.currentUser && uid === auth.currentUser.uid) return 'Tú';
+    const u = getUserById(uid);
+    return u ? getDisplayName(u) : 'Tu amigo';
+}
+function tttWinner(board) {
+    for (const [a, b, c] of TTT_LINES) {
+        if (board[a] !== '-' && board[a] === board[b] && board[a] === board[c]) return board[a];
+    }
+    return null;
+}
+function rpsOutcome(pa, pb) {
+    if (pa === pb) return 'draw';
+    return ((pa === 'r' && pb === 's') || (pa === 's' && pb === 'p') || (pa === 'p' && pb === 'r')) ? 'a' : 'b';
+}
+async function createGame(kind) {
+    if (!activeChatUser || activeChatUser.isGroup || !auth.currentUser) return;
+    const me = auth.currentUser.uid, other = activeChatUser.uid;
+    let game, text;
+    if (kind === 'ttt') {
+        game = { kind: 'ttt', board: '---------', x: me, o: other, turn: me, status: 'playing', winner: '' };
+        text = '🎮 Tres en raya';
+    } else {
+        game = { kind: 'rps', a: me, b: other, picks: {}, status: 'playing' };
+        text = '🎮 Piedra, papel o tijera';
+    }
+    if (gameModal) gameModal.classList.remove('active');
+    await sendMessage(text, 'game', false, { game: game });
+}
+async function playTtt(msgId, idx) {
+    const m = allMessages.find(x => x.id === msgId);
+    if (!m || !m.game || m.game.kind !== 'ttt' || !auth.currentUser) return;
+    const g = m.game, me = auth.currentUser.uid;
+    if (g.status !== 'playing' || g.turn !== me || g.board[idx] !== '-') return;
+    const mark = g.x === me ? 'x' : 'o';
+    const board = g.board.slice(0, idx) + mark + g.board.slice(idx + 1);
+    const next = Object.assign({}, g, { board: board, turn: g.turn === g.x ? g.o : g.x });
+    if (tttWinner(board)) { next.status = 'won'; next.winner = me; }
+    else if (board.indexOf('-') === -1) { next.status = 'draw'; next.winner = ''; }
+    try { await db.collection('messages').doc(msgId).update({ game: next }); }
+    catch (e) { console.error('Error en el juego:', e); showToast('No se pudo jugar. Inténtalo otra vez.', 3000); }
+}
+async function playRps(msgId, choice) {
+    const m = allMessages.find(x => x.id === msgId);
+    if (!m || !m.game || m.game.kind !== 'rps' || !auth.currentUser || !RPS_ICONS[choice]) return;
+    const me = auth.currentUser.uid, g = m.game;
+    if ((me !== g.a && me !== g.b) || (g.picks && g.picks[me])) return;
+    try { await db.collection('messages').doc(msgId).update({ ['game.picks.' + me]: choice }); }
+    catch (e) { console.error('Error en el juego:', e); showToast('No se pudo jugar. Inténtalo otra vez.', 3000); }
+}
+async function gameRematch(msg) {
+    const g = msg.game;
+    if (!g || !activeChatUser) return;
+    if (g.kind === 'ttt') {
+        await sendMessage('🎮 Tres en raya', 'game', false, { game: { kind: 'ttt', board: '---------', x: g.o, o: g.x, turn: g.o, status: 'playing', winner: '' } });
+    } else {
+        await sendMessage('🎮 Piedra, papel o tijera', 'game', false, { game: { kind: 'rps', a: g.b, b: g.a, picks: {}, status: 'playing' } });
+    }
+}
+// Confeti solo si VES cómo ganas (no con partidas viejas del historial)
+function trackGameResult(msg, state, winnerUid) {
+    const prev = gameStatusSeen.get(msg.id);
+    gameStatusSeen.set(msg.id, state);
+    if (prev === 'playing' && state === 'finished' && winnerUid && auth.currentUser && winnerUid === auth.currentUser.uid) fireConfetti();
+}
+function buildGameBox(box, msg) {
+    const g = msg.game, me = auth.currentUser.uid;
+    box.innerHTML = '';
+    box.classList.add('game-box');
+    if (!g || (g.kind !== 'ttt' && g.kind !== 'rps')) { box.textContent = '🎮 Juego'; return; }
+
+    if (g.kind === 'ttt') {
+        box.appendChild(mkEl('div', 'game-title', '❌⭕ Tres en raya'));
+        box.appendChild(mkEl('div', 'game-players', nameOfUid(g.x) + ' = ✕  ·  ' + nameOfUid(g.o) + ' = ○'));
+        const grid = mkEl('div', 'ttt-grid');
+        const canPlay = g.status === 'playing' && g.turn === me;
+        for (let i = 0; i < 9; i++) {
+            const c = g.board[i];
+            const cell = mkEl('button', 'ttt-cell' + (c === 'x' ? ' x' : c === 'o' ? ' o' : ''), c === 'x' ? '✕' : c === 'o' ? '○' : '');
+            cell.type = 'button';
+            cell.setAttribute('aria-label', 'Casilla ' + (i + 1));
+            cell.disabled = !(canPlay && c === '-');
+            cell.addEventListener('click', (e) => { e.stopPropagation(); playTtt(msg.id, i); });
+            grid.appendChild(cell);
+        }
+        box.appendChild(grid);
+        let status;
+        if (g.status === 'playing') status = g.turn === me ? '👉 Te toca' : '⏳ Turno de ' + nameOfUid(g.turn);
+        else if (g.status === 'draw') status = '🤝 Empate';
+        else status = g.winner === me ? '🎉 ¡Ganaste!' : '😅 Ganó ' + nameOfUid(g.winner);
+        box.appendChild(mkEl('div', 'game-status', status));
+        trackGameResult(msg, g.status === 'playing' ? 'playing' : 'finished', g.status === 'won' ? g.winner : '');
+        if (g.status !== 'playing') {
+            const r = mkEl('button', 'game-rematch', '🔁 Revancha'); r.type = 'button';
+            r.addEventListener('click', (e) => { e.stopPropagation(); gameRematch(msg); });
+            box.appendChild(r);
+        }
+        return;
+    }
+
+    // Piedra, papel o tijera
+    box.appendChild(mkEl('div', 'game-title', '✊✋✌️ Piedra, papel o tijera'));
+    box.appendChild(mkEl('div', 'game-players', nameOfUid(g.a) + '  vs  ' + nameOfUid(g.b)));
+    const picks = g.picks || {};
+    const pa = picks[g.a], pb = picks[g.b];
+    const iAmPlayer = me === g.a || me === g.b;
+    if (pa && pb) {
+        const row = mkEl('div', 'rps-reveal');
+        [[g.a, pa], [g.b, pb]].forEach(([u, p]) => {
+            const side = mkEl('div', 'rps-side');
+            side.appendChild(mkEl('div', 'rps-icon', RPS_ICONS[p] || '❔'));
+            side.appendChild(mkEl('div', 'rps-who', nameOfUid(u)));
+            row.appendChild(side);
+        });
+        box.appendChild(row);
+        const out = rpsOutcome(pa, pb);
+        const winnerUid = out === 'a' ? g.a : out === 'b' ? g.b : '';
+        box.appendChild(mkEl('div', 'game-status', out === 'draw' ? '🤝 Empate' : (winnerUid === me ? '🎉 ¡Ganaste!' : '😅 Ganó ' + nameOfUid(winnerUid))));
+        trackGameResult(msg, 'finished', winnerUid);
+        const r = mkEl('button', 'game-rematch', '🔁 Revancha'); r.type = 'button';
+        r.addEventListener('click', (e) => { e.stopPropagation(); gameRematch(msg); });
+        box.appendChild(r);
+        return;
+    }
+    trackGameResult(msg, 'playing', '');
+    if (iAmPlayer && !picks[me]) {
+        const row = mkEl('div', 'rps-choices');
+        ['r', 'p', 's'].forEach(k => {
+            const b = mkEl('button', 'rps-btn', RPS_ICONS[k]);
+            b.type = 'button'; b.title = RPS_NAMES[k];
+            b.addEventListener('click', (e) => { e.stopPropagation(); playRps(msg.id, k); });
+            row.appendChild(b);
+        });
+        box.appendChild(row);
+        box.appendChild(mkEl('div', 'game-status', '👉 Elige: ¡no se lo digas a nadie!'));
+    } else {
+        const other = me === g.a ? g.b : g.a;
+        box.appendChild(mkEl('div', 'game-status', iAmPlayer ? ('Elegiste ' + (RPS_ICONS[picks[me]] || '') + '. ⏳ Esperando a ' + nameOfUid(other) + '…') : '⏳ Esperando a los jugadores…'));
+    }
+}
+(function setupGameUi() {
+    const b = document.getElementById('plus-game');
+    if (b) b.addEventListener('click', () => { closePlusMenu(); if (gameModal) gameModal.classList.add('active'); });
+    const close = document.getElementById('close-game-modal');
+    if (close) close.addEventListener('click', () => gameModal.classList.remove('active'));
+    document.querySelectorAll('#game-modal .game-choice').forEach(btn => btn.addEventListener('click', () => createGame(btn.dataset.kind)));
+    if (gameModal) gameModal.addEventListener('click', (e) => { if (e.target === gameModal) gameModal.classList.remove('active'); });
+})();
+
+// ───── Cumpleaños ─────
+const BIRTHDAY_MONTHS = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
+function isLeapYear(y) { return (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0; }
+function daysInMonthForBirthday(month) { return [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]; }
+function validBirthday(md) {
+    const m = /^(\d\d)-(\d\d)$/.exec(String(md || ''));
+    if (!m) return false;
+    const mo = Number(m[1]), da = Number(m[2]);
+    return mo >= 1 && mo <= 12 && da >= 1 && da <= daysInMonthForBirthday(mo);
+}
+function birthdayDateInYear(md, year) {
+    let mo = Number(md.slice(0, 2)), da = Number(md.slice(3, 5));
+    if (mo === 2 && da === 29 && !isLeapYear(year)) da = 28;
+    return new Date(year, mo - 1, da);
+}
+function daysUntilBirthday(md, now) {
+    if (!validBirthday(md)) return -1;
+    now = now || new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    let next = birthdayDateInYear(md, now.getFullYear()).getTime();
+    if (next < today) next = birthdayDateInYear(md, now.getFullYear() + 1).getTime();
+    return Math.round((next - today) / 86400000);
+}
+function isBirthdayToday(u, now) { return !!u && daysUntilBirthday(u.birthday, now) === 0; }
+
+function renderBirthdayBanner() {
+    const list = document.getElementById('contact-list');
+    if (!list || !list.parentNode) return;
+    let box = document.getElementById('birthday-banner');
+    if (!box) { box = document.createElement('div'); box.id = 'birthday-banner'; list.parentNode.insertBefore(box, list); }
+    box.innerHTML = '';
+    if (!auth.currentUser || !currentUserData) { box.style.display = 'none'; return; }
+    const people = [currentUserData].concat(allUsers.filter(u => u.uid !== currentUserData.uid));
+    const rows = [];
+    people.forEach(u => {
+        const d = daysUntilBirthday(u.birthday);
+        if (d >= 0 && d <= 3) rows.push({ u: u, d: d });
+    });
+    rows.sort((a, b) => a.d - b.d);
+    if (!rows.length) { box.style.display = 'none'; return; }
+    box.style.display = 'flex';
+    rows.forEach(({ u, d }) => {
+        const mine = u.uid === currentUserData.uid;
+        const row = mkEl('div', 'bday-row' + (d === 0 ? ' today' : ''));
+        const name = mine ? 'ti' : getDisplayName(u);
+        let text;
+        if (d === 0) text = mine ? '🎂 ¡Hoy es tu cumpleaños! 🎉' : '🎂 Hoy cumple ' + name;
+        else text = '📅 ' + (mine ? 'Tu cumpleaños' : 'Cumple ' + name) + (d === 1 ? ' es mañana' : ' es en ' + d + ' días');
+        row.appendChild(mkEl('span', 'bday-text', text));
+        if (d === 0 && !mine) {
+            const b = mkEl('button', 'bday-btn', '🎉 Felicitar');
+            b.type = 'button';
+            b.addEventListener('click', () => congratulate(u.uid));
+            row.appendChild(b);
+        }
+        box.appendChild(row);
+    });
+}
+function congratulate(uid) {
+    const u = allUsers.find(x => x.uid === uid);
+    if (!u) return;
+    openChatWith(u);
+    if (!messageInput.value.trim()) {
+        messageInput.value = '¡Feliz cumpleaños! 🎂🎉';
+        messageInput.dispatchEvent(new Event('input'));
+    }
+    messageInput.focus();
+}
+function checkMyBirthday() {
+    try {
+        if (!currentUserData || !auth.currentUser || !isBirthdayToday(currentUserData)) return;
+        const key = 'chatsek-bday-seen-' + auth.currentUser.uid;
+        const today = dateKey();
+        if (localStorage.getItem(key) === today) return;
+        try { localStorage.setItem(key, today); } catch (e) { /* sin almacenamiento */ }
+        let ov = document.getElementById('birthday-overlay');
+        if (!ov) {
+            ov = document.createElement('div');
+            ov.id = 'birthday-overlay';
+            ov.innerHTML = '<div class="bday-card"><div class="bday-cake">🎂</div><h2 class="bday-title"></h2><p>¡Todos tus amigos te desean un día genial!</p><button type="button" class="btn-login bday-close">¡Gracias! 🎉</button></div>';
+            document.body.appendChild(ov);
+            ov.querySelector('.bday-close').addEventListener('click', () => { ov.style.display = 'none'; });
+        }
+        ov.querySelector('.bday-title').textContent = '¡Feliz cumpleaños, ' + getDisplayName(currentUserData) + '!';
+        ov.style.display = 'flex';
+        fireConfetti();
+        setTimeout(fireConfetti, 1800);
+    } catch (e) { console.warn('Cumpleaños:', e.message); }
+}
+(function setupBirthdayFields() {
+    const dd = document.getElementById('birthday-day'), mm = document.getElementById('birthday-month');
+    if (!dd || !mm) return;
+    for (let i = 1; i <= 31; i++) { const o = document.createElement('option'); o.value = pad2(i); o.textContent = String(i); dd.appendChild(o); }
+    BIRTHDAY_MONTHS.forEach((n, i) => { const o = document.createElement('option'); o.value = pad2(i + 1); o.textContent = n; mm.appendChild(o); });
+})();
+function fillBirthdayFields() {
+    const dd = document.getElementById('birthday-day'), mm = document.getElementById('birthday-month');
+    if (!dd || !mm) return;
+    const b = currentUserData && currentUserData.birthday;
+    if (validBirthday(b)) { mm.value = b.slice(0, 2); dd.value = b.slice(3, 5); } else { mm.value = ''; dd.value = ''; }
+}
+// Devuelve '' (sin cumpleaños), 'MM-DD' o null si lo elegido no es válido
+function readBirthdayFields() {
+    const dd = document.getElementById('birthday-day'), mm = document.getElementById('birthday-month');
+    if (!dd || !mm) return '';
+    if (!dd.value && !mm.value) return '';
+    if (!dd.value || !mm.value) return null;
+    const md = mm.value + '-' + dd.value;
+    return validBirthday(md) ? md : null;
+}
+
+// ───── Navidad: nieve, adornos y cuenta atrás ─────
+function isChristmasSeason(d) {
+    d = d || new Date();
+    return d.getMonth() === 11 || (d.getMonth() === 0 && d.getDate() <= 6);
+}
+const SNOW_KEY = 'chatsek-snow';
+function snowEnabled() { try { return localStorage.getItem(SNOW_KEY) !== 'off'; } catch (e) { return true; } }
+function setSnowEnabled(on) { try { localStorage.setItem(SNOW_KEY, on ? 'on' : 'off'); } catch (e) { /* sin almacenamiento */ } }
+function seasonNoteText(d) {
+    d = d || new Date();
+    if (d.getMonth() === 11 && d.getDate() < 25) {
+        const left = 25 - d.getDate();
+        return '🎄 ' + (left === 1 ? 'Mañana es Navidad' : 'Faltan ' + left + ' días para Navidad');
+    }
+    if (d.getMonth() === 11 && d.getDate() === 25) return '🎅 ¡Feliz Navidad!';
+    if (isChristmasSeason(d)) return '🎁 ¡Felices fiestas!';
+    return '';
+}
+function renderSnow() {
+    let layer = document.getElementById('snow-layer');
+    const wanted = isChristmasSeason() && snowEnabled();
+    let reduced = false;
+    try { reduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (e) { /* sigue */ }
+    if (!wanted || reduced) { if (layer) layer.remove(); return; }
+    if (layer) return;
+    layer = document.createElement('div');
+    layer.id = 'snow-layer';
+    layer.setAttribute('aria-hidden', 'true');
+    for (let i = 0; i < 32; i++) {
+        const f = document.createElement('span');
+        f.className = 'snowflake';
+        f.textContent = i % 3 === 0 ? '❄' : '•';
+        f.style.left = (Math.random() * 100).toFixed(1) + 'vw';
+        f.style.fontSize = (8 + Math.random() * 12).toFixed(0) + 'px';
+        f.style.animationDuration = (9 + Math.random() * 10).toFixed(1) + 's';
+        f.style.animationDelay = (-Math.random() * 16).toFixed(1) + 's';
+        f.style.setProperty('--sway', (Math.random() * 60 - 30).toFixed(0) + 'px');
+        f.style.opacity = (0.5 + Math.random() * 0.5).toFixed(2);
+        layer.appendChild(f);
+    }
+    document.body.appendChild(layer);
+}
+function initSeason() {
+    const on = isChristmasSeason();
+    if (on) document.documentElement.setAttribute('data-season', 'xmas'); else document.documentElement.removeAttribute('data-season');
+    const note = document.getElementById('season-note');
+    if (note) note.textContent = seasonNoteText();
+    renderSnow();
+    const t = document.getElementById('snow-toggle');
+    if (t) t.checked = snowEnabled();
+    const row = document.getElementById('snow-setting');
+    if (row) row.style.display = on ? '' : 'none';
+}
+(function setupSnowToggle() {
+    const t = document.getElementById('snow-toggle');
+    if (t) t.addEventListener('change', () => { setSnowEnabled(t.checked); renderSnow(); });
+    initSeason();
+})();
