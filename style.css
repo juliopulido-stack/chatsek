@@ -3206,3 +3206,234 @@ html[data-chatbg="xmas"] .chat-messages { background-image: url("data:image/svg+
     .ttt-grid { grid-template-columns: repeat(3, 48px); }
     .ttt-cell { width: 48px; height: 48px; }
 }
+
+/* ═══ v3.4.21: recuperación, edición de alias, bloqueo con chat y tiempo extra ═══ */
+
+.reset-status {
+    margin-top: 8px;
+    font-size: 13px;
+    line-height: 1.4;
+    padding: 8px 10px;
+    border-radius: 8px;
+    text-align: left;
+}
+.reset-status.success {
+    background: rgba(22, 163, 74, 0.14);
+    color: #16a34a;
+    border: 1px solid rgba(22, 163, 74, 0.35);
+}
+.reset-status.error {
+    background: rgba(220, 38, 38, 0.12);
+    color: var(--error);
+    border: 1px solid rgba(220, 38, 38, 0.3);
+}
+
+.admin-edit-note {
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.4;
+    margin-bottom: 8px;
+}
+
+/* Pantalla de cuenta bloqueada (misma pestaña, estilo similar a sin tiempo) */
+#account-blocked-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 100001;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: linear-gradient(160deg, #4c0519, #0f172a);
+    padding: 20px;
+    overflow-y: auto;
+}
+.blocked-card {
+    background: var(--bg-panel);
+    color: var(--text-primary);
+    border-radius: 20px;
+    padding: 36px 28px;
+    max-width: 440px;
+    width: 100%;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    border: 2px solid #f43f5e;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+    margin: auto;
+}
+.blocked-card .bl-icon { font-size: 60px; line-height: 1; }
+.blocked-card .bl-title { font-size: 24px; }
+.blocked-card .bl-text { color: var(--text-secondary); font-size: 15px; line-height: 1.5; }
+
+/* Ventana pequeña de chat de solicitud de desbloqueo */
+#unblock-chat-popup {
+    position: fixed;
+    inset: 0;
+    z-index: 100002;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    background: rgba(15, 23, 42, 0.6);
+    padding: 16px;
+}
+.unblock-chat-window {
+    width: min(94vw, 420px);
+    height: min(76vh, 520px);
+    background: var(--bg-panel);
+    color: var(--text-primary);
+    border-radius: 16px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border: 1px solid var(--border-color);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+}
+.unblock-chat-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 16px;
+    background: var(--primary);
+    color: #fff;
+}
+.unblock-chat-header h3 {
+    font-size: 15px;
+    font-weight: 700;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.unblock-chat-close {
+    background: rgba(255, 255, 255, 0.2);
+    border: none;
+    color: #fff;
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    cursor: pointer;
+    font-size: 15px;
+    flex-shrink: 0;
+}
+.unblock-chat-close:hover { background: rgba(255, 255, 255, 0.35); }
+.unblock-chat-messages {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px;
+    background: var(--bg-color);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.unblock-empty {
+    margin: auto;
+    text-align: center;
+    color: var(--text-secondary);
+    font-size: 13px;
+    line-height: 1.5;
+    padding: 16px;
+}
+.unblock-msg {
+    max-width: 82%;
+    padding: 8px 11px;
+    border-radius: 12px;
+    font-size: 14px;
+    line-height: 1.35;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+    align-self: flex-start;
+    background: var(--bg-panel);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+}
+.unblock-msg.mine {
+    align-self: flex-end;
+    background: var(--primary);
+    color: #fff;
+    border-color: transparent;
+}
+.unblock-msg-sender {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--primary-dark);
+    margin-bottom: 2px;
+}
+.unblock-msg.mine .unblock-msg-sender { color: rgba(255, 255, 255, 0.85); }
+.unblock-msg-time {
+    font-size: 10px;
+    opacity: 0.7;
+    text-align: right;
+    margin-top: 3px;
+}
+.unblock-chat-error {
+    padding: 6px 12px;
+    font-size: 12px;
+    color: var(--error);
+    background: rgba(220, 38, 38, 0.08);
+    display: none;
+}
+.unblock-chat-input-row {
+    display: flex;
+    gap: 8px;
+    padding: 10px 12px;
+    border-top: 1px solid var(--border-color);
+    background: var(--bg-panel);
+}
+.unblock-chat-input-row input {
+    flex: 1;
+    min-width: 0;
+    padding: 9px 12px;
+    border-radius: 20px;
+    border: 1px solid var(--border-color);
+    background: var(--input-bg);
+    color: var(--text-primary);
+    font-size: 14px;
+    outline: none;
+}
+.unblock-chat-input-row button {
+    padding: 0 16px;
+    border: none;
+    border-radius: 20px;
+    background: var(--primary);
+    color: #fff;
+    font-weight: 700;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+.unblock-chat-input-row button:disabled { opacity: 0.6; cursor: default; }
+
+/* Extra time mode inside Activity */
+.extra-time-mode-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.extra-time-badge {
+    display: inline-block;
+    font-size: 12px;
+    font-weight: 700;
+    padding: 3px 9px;
+    border-radius: 10px;
+    background: rgba(245, 158, 11, 0.2);
+    color: #b45309;
+}
+.activity-request-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 8px;
+    flex-wrap: wrap;
+}
+.activity-request-actions button {
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: none;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+    background: #f59e0b;
+    color: #fff;
+}
+

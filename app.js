@@ -20,7 +20,7 @@ try {
             new firebase.appCheck.ReCaptchaV3Provider('6LdyqYMsAAAAAPjGQD-PSjuIjarpCBXO-E-sw9sW'),
             true
         );
-        console.log("ChatSEK v3.4.20 - App Check activado.");
+        console.log("ChatSEK v3.4.21 - App Check activado.");
     }
 } catch (e) {
     console.error("App Check error:", e.message);
@@ -60,6 +60,12 @@ let audioContext = null;
 let editingMessageId = null;
 let replyingToMessage = null;
 let isUserBanned = false; // New global ban state
+let isAccountBlocked = false;
+let blockedSelfUnsub = null;
+let unblockChatUnsub = null;
+let unblockGroupId = null;
+let unblockSendBusy = false;
+const unblockUsersCache = {};
 let unsubscribeMessages = null;
 let unsubscribeUsers = null;
 let unsubscribeGroups = null;
@@ -370,32 +376,334 @@ async function applyStrike() {
     location.reload(); // Force check
 }
 
-function checkBanStatus(data) {
-    if (!data.banUntil) return false;
+function getBlockInfo(data) {
+    if (!data) return null;
 
-    if (data.banUntil === "permanent") {
-        showBanScreen("Sanción Permanente", "Has sido expulsado definitivamente por acumular 6 faltas. Contacta con un SuperAdmin para solicitar el desbloqueo.");
-        return true;
+    if (data.disabled === true) {
+        return {
+            type: 'disabled',
+            title: 'Estás bloqueado',
+            message: 'Tu cuenta ha sido desactivada por un administrador. Contacta con los SuperAdmins para llegar a un acuerdo y solicitar el desbloqueo.'
+        };
     }
 
-    const now = Date.now();
-    const banDate = data.banUntil.toMillis();
+    if (!data.banUntil) return null;
 
+    if (data.banUntil === "permanent") {
+        return {
+            type: 'ban',
+            title: 'Estás bloqueado',
+            message: 'Has sido suspendido permanentemente por acumular 6 faltas. Contacta con los SuperAdmins para llegar a un acuerdo y solicitar el desbloqueo.'
+        };
+    }
+
+    const banDate = typeof data.banUntil.toMillis === 'function' ? data.banUntil.toMillis() : 0;
+    const now = Date.now();
     if (now < banDate) {
         const timeLeft = banDate - now;
         const hours = Math.floor(timeLeft / (1000 * 60 * 60));
-        const minutes = Math.floor((timeLeft % (1000 * 60 * 60)) / (1000 * 60));
+        const minutes = Math.max(1, Math.floor((timeLeft % (1000 * 60 * 60)) / (1000 * 60)));
         const days = Math.floor(hours / 24);
 
-        let msg = `Tu cuenta está suspendida. Quedan `;
+        let msg = `Tu cuenta está suspendida temporalmente. Quedan `;
         if (days > 0) msg += `${days} días y ${hours % 24} horas.`;
         else if (hours > 0) msg += `${hours} horas y ${minutes} minutos.`;
         else msg += `${minutes} minutos.`;
+        msg += ` Contacta con los SuperAdmins si quieres hablar sobre el desbloqueo.`;
 
-        showBanScreen("Cuenta Suspendida", msg);
-        return true;
+        return {
+            type: 'ban',
+            title: 'Estás bloqueado',
+            message: msg
+        };
     }
-    return false;
+
+    return null;
+}
+
+function checkBanStatus(data) {
+    const info = getBlockInfo(data);
+    if (!info) return false;
+    showAccountBlocked(info, true);
+    return true;
+}
+
+function showAccountBlocked(info, watchSelf = false) {
+    isUserBanned = true;
+    isAccountBlocked = true;
+    stopTyping();
+    hideTimeWarning();
+    hideParentalLock();
+
+    let el = document.getElementById('account-blocked-overlay');
+    if (!el) {
+        el = document.createElement('div');
+        el.id = 'account-blocked-overlay';
+        el.innerHTML =
+            '<div class="blocked-card">' +
+                '<div class="bl-icon">🔒</div>' +
+                '<h2 class="bl-title"></h2>' +
+                '<p class="bl-text"></p>' +
+                '<button type="button" class="btn-login" id="btn-contact-superadmins">💬 Contactar con SuperAdmins</button>' +
+                '<button type="button" class="btn-secondary" id="btn-blocked-logout">Cerrar sesión</button>' +
+            '</div>';
+        document.body.appendChild(el);
+        el.querySelector('#btn-contact-superadmins').addEventListener('click', openUnblockChat);
+        el.querySelector('#btn-blocked-logout').addEventListener('click', async () => {
+            try { await updateUserStatus('offline'); } catch (e) { /* no crítico */ }
+            hideAccountBlocked();
+            auth.signOut();
+        });
+    }
+    el.querySelector('.bl-title').textContent = (info && info.title) || 'Estás bloqueado';
+    el.querySelector('.bl-text').textContent = (info && info.message) || 'Tu cuenta está bloqueada.';
+    el.style.display = 'flex';
+
+    if (watchSelf && auth.currentUser && !blockedSelfUnsub) {
+        const uid = auth.currentUser.uid;
+        blockedSelfUnsub = db.collection('users').doc(uid).onSnapshot((snap) => {
+            if (!snap.exists || !auth.currentUser) return;
+            const nextData = { uid: snap.id, ...snap.data() };
+            currentUserData = nextData;
+            const nextBlock = getBlockInfo(nextData);
+            if (!nextBlock) {
+                hideAccountBlocked();
+                handleUserLogin(auth.currentUser);
+            } else {
+                const ov = document.getElementById('account-blocked-overlay');
+                if (ov) {
+                    ov.querySelector('.bl-title').textContent = nextBlock.title;
+                    ov.querySelector('.bl-text').textContent = nextBlock.message;
+                }
+            }
+        }, (err) => console.warn('Listener de desbloqueo:', err.message));
+    }
+}
+
+function hideAccountBlocked() {
+    isUserBanned = false;
+    isAccountBlocked = false;
+    if (blockedSelfUnsub) { try { blockedSelfUnsub(); } catch (e) { } blockedSelfUnsub = null; }
+    closeUnblockChat();
+    const el = document.getElementById('account-blocked-overlay');
+    if (el) el.style.display = 'none';
+}
+
+function ensureUnblockPopup() {
+    let ov = document.getElementById('unblock-chat-popup');
+    if (!ov) {
+        ov = document.createElement('div');
+        ov.id = 'unblock-chat-popup';
+        ov.innerHTML =
+            '<div class="unblock-chat-window">' +
+                '<div class="unblock-chat-header">' +
+                    '<h3 id="unblock-chat-title">Solicitud de desbloqueo</h3>' +
+                    '<button type="button" class="unblock-chat-close" id="unblock-chat-close" title="Cerrar">✕</button>' +
+                '</div>' +
+                '<div class="unblock-chat-messages" id="unblock-chat-messages"></div>' +
+                '<div class="unblock-chat-error" id="unblock-chat-error"></div>' +
+                '<div class="unblock-chat-input-row">' +
+                    '<input type="text" id="unblock-chat-input" placeholder="Escribe un mensaje..." maxlength="1000" autocomplete="off">' +
+                    '<button type="button" id="unblock-chat-send">Enviar</button>' +
+                '</div>' +
+            '</div>';
+        document.body.appendChild(ov);
+        ov.querySelector('#unblock-chat-close').addEventListener('click', closeUnblockChat);
+        ov.addEventListener('click', (e) => { if (e.target === ov) closeUnblockChat(); });
+        ov.querySelector('#unblock-chat-send').addEventListener('click', sendUnblockMessage);
+        ov.querySelector('#unblock-chat-input').addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && !e.isComposing) {
+                e.preventDefault();
+                sendUnblockMessage();
+            }
+        });
+    }
+    return ov;
+}
+
+function closeUnblockChat() {
+    if (unblockChatUnsub) { try { unblockChatUnsub(); } catch (e) { } unblockChatUnsub = null; }
+    unblockGroupId = null;
+    const ov = document.getElementById('unblock-chat-popup');
+    if (ov) ov.style.display = 'none';
+}
+
+function showUnblockChatError(text) {
+    const errEl = document.getElementById('unblock-chat-error');
+    if (!errEl) return;
+    if (!text) { errEl.textContent = ''; errEl.style.display = 'none'; return; }
+    errEl.textContent = text;
+    errEl.style.display = 'block';
+}
+
+async function resolveUnblockSenderName(uid) {
+    if (auth.currentUser && uid === auth.currentUser.uid) return getDisplayName(currentUserData) || 'Tú';
+    if (unblockUsersCache[uid]) return unblockUsersCache[uid];
+    const fromAll = allUsers.find(u => u.uid === uid);
+    if (fromAll) {
+        unblockUsersCache[uid] = getDisplayName(fromAll);
+        return unblockUsersCache[uid];
+    }
+    try {
+        const doc = await db.collection('users').doc(uid).get();
+        if (doc.exists) {
+            const name = getDisplayName({ uid: doc.id, ...doc.data() });
+            unblockUsersCache[uid] = name;
+            return name;
+        }
+    } catch (e) { /* sin nombre */ }
+    return 'SuperAdmin';
+}
+
+function renderUnblockMessages(msgs) {
+    const box = document.getElementById('unblock-chat-messages');
+    if (!box) return;
+    box.innerHTML = '';
+    if (!msgs || msgs.length === 0) {
+        box.appendChild(mkEl('div', 'unblock-empty', 'Escribe aquí tu mensaje para hablar con los SuperAdmins y llegar a un acuerdo sobre tu desbloqueo.'));
+        return;
+    }
+    const myUid = auth.currentUser ? auth.currentUser.uid : '';
+    msgs.forEach((m) => {
+        if (m.isDeleted) return;
+        const isMine = m.senderId === myUid;
+        const item = mkEl('div', 'unblock-msg' + (isMine ? ' mine' : ''));
+        if (!isMine) {
+            const senderEl = mkEl('div', 'unblock-msg-sender', unblockUsersCache[m.senderId] || 'SuperAdmin');
+            item.appendChild(senderEl);
+            if (!unblockUsersCache[m.senderId]) {
+                resolveUnblockSenderName(m.senderId).then((n) => { senderEl.textContent = n; });
+            }
+        }
+        const txt = mkEl('div', '');
+        txt.textContent = m.text || '';
+        item.appendChild(txt);
+        item.appendChild(mkEl('div', 'unblock-msg-time', m.time || ''));
+        box.appendChild(item);
+    });
+    box.scrollTop = box.scrollHeight;
+}
+
+async function openUnblockChat() {
+    if (!auth.currentUser || !currentUserData) return;
+    const ov = ensureUnblockPopup();
+    const msgBox = ov.querySelector('#unblock-chat-messages');
+    const titleEl = ov.querySelector('#unblock-chat-title');
+    const sendBtnEl = ov.querySelector('#unblock-chat-send');
+    const inputEl = ov.querySelector('#unblock-chat-input');
+    const uid = auth.currentUser.uid;
+    const displayAlias = getDisplayName(currentUserData) || currentUserData.name || 'Usuario';
+    const groupName = `${displayAlias} solicitud de desbloqueo`;
+    const gid = 'unblock_' + uid;
+
+    titleEl.textContent = groupName;
+    showUnblockChatError('');
+    msgBox.innerHTML = '<div class="unblock-empty">Abriendo chat con los SuperAdmins…</div>';
+    sendBtnEl.disabled = true;
+    ov.style.display = 'flex';
+
+    try {
+        // Cargar lista actual de SuperAdmins para que todos entren en el grupo
+        const superSnap = await db.collection('users').where('role', '==', 'super_admin').get();
+        const superIds = [];
+        superSnap.forEach(d => {
+            const data = d.data();
+            superIds.push(d.id);
+            unblockUsersCache[d.id] = getDisplayName({ uid: d.id, ...data });
+        });
+        unblockUsersCache[uid] = displayAlias;
+
+        const memberIds = Array.from(new Set([uid, ...superIds]));
+        const groupRef = db.collection('groups').doc(gid);
+        const groupDoc = await groupRef.get();
+
+        if (!groupDoc.exists) {
+            await groupRef.set({
+                name: groupName,
+                members: memberIds,
+                createdBy: uid,
+                isUnblockRequest: true,
+                unblockUserId: uid,
+                createdAt: firebase.firestore.FieldValue.serverTimestamp()
+            });
+        } else {
+            const existing = groupDoc.data() || {};
+            const mergedMembers = Array.from(new Set([...(existing.members || []), ...memberIds]));
+            await groupRef.update({
+                name: groupName,
+                members: mergedMembers,
+                isUnblockRequest: true,
+                unblockUserId: uid
+            });
+        }
+
+        unblockGroupId = gid;
+        sendBtnEl.disabled = false;
+        if (unblockChatUnsub) { try { unblockChatUnsub(); } catch (e) { } }
+        unblockChatUnsub = db.collection('messages')
+            .where('groupId', '==', gid)
+            .onSnapshot((snap) => {
+                const list = [];
+                snap.forEach(d => list.push({ id: d.id, ...d.data() }));
+                list.sort((a, b) => {
+                    const ta = a.timestamp && typeof a.timestamp.toMillis === 'function' ? a.timestamp.toMillis() : 0;
+                    const tb = b.timestamp && typeof b.timestamp.toMillis === 'function' ? b.timestamp.toMillis() : 0;
+                    return ta - tb;
+                });
+                renderUnblockMessages(list);
+            }, (err) => {
+                console.error('Error escuchando chat de desbloqueo:', err);
+                showUnblockChatError('No se pudieron cargar los mensajes: ' + (err.code === 'permission-denied' ? 'sin permisos en Firestore.' : err.message));
+            });
+        setTimeout(() => inputEl.focus(), 100);
+    } catch (e) {
+        console.error('Error abriendo solicitud de desbloqueo:', e);
+        msgBox.innerHTML = '<div class="unblock-empty">No se pudo abrir el grupo de desbloqueo.</div>';
+        if (e.code === 'permission-denied') {
+            showUnblockChatError('Sin permisos en Firestore. Asegúrate de tener publicadas las reglas actualizadas para solicitudes de desbloqueo.');
+        } else {
+            showUnblockChatError('Error: ' + e.message);
+        }
+    }
+}
+
+async function sendUnblockMessage() {
+    if (!auth.currentUser || !unblockGroupId || unblockSendBusy) return;
+    const inputEl = document.getElementById('unblock-chat-input');
+    const sendBtnEl = document.getElementById('unblock-chat-send');
+    if (!inputEl || !sendBtnEl) return;
+    const text = inputEl.value.trim();
+    if (!text) return;
+
+    unblockSendBusy = true;
+    sendBtnEl.disabled = true;
+    showUnblockChatError('');
+    try {
+        const now = new Date();
+        const time = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
+        await db.collection('messages').add({
+            senderId: auth.currentUser.uid,
+            groupId: unblockGroupId,
+            text: text.slice(0, 1000),
+            type: 'text',
+            audioOnly: false,
+            time: time,
+            timestamp: firebase.firestore.FieldValue.serverTimestamp(),
+            readBy: [auth.currentUser.uid]
+        });
+        inputEl.value = '';
+    } catch (e) {
+        console.error('Error enviando mensaje de desbloqueo:', e);
+        if (e.code === 'permission-denied') {
+            showUnblockChatError('No tienes permiso en Firestore para enviar mensajes mientras estás sancionado. Publica las reglas actualizadas de firestore.rules.');
+        } else {
+            showUnblockChatError('No se pudo enviar: ' + e.message);
+        }
+    } finally {
+        unblockSendBusy = false;
+        sendBtnEl.disabled = false;
+        inputEl.focus();
+    }
 }
 
 function showBanScreen(title, message) {
@@ -404,12 +712,14 @@ function showBanScreen(title, message) {
         <div style="background: #0f172a; height: 100vh; display: flex; align-items: center; justify-content: center; color: white; font-family: 'Inter', sans-serif; text-align: center; padding: 20px;">
             <div style="max-width: 500px; background: #1e293b; padding: 40px; border-radius: 20px; border: 2px solid #f43f5e; box-shadow: 0 0 50px rgba(244, 63, 94, 0.2);">
                 <i class="fas fa-gavel" style="font-size: 60px; color: #f43f5e; margin-bottom: 20px;"></i>
-                <h1 style="font-size: 32px; margin-bottom: 20px;">${title}</h1>
-                <p style="color: #94a3b8; font-size: 18px; line-height: 1.6; margin-bottom: 30px;">${message}</p>
-                <button onclick="location.reload()" class="btn-login" style="width: 100%;">Reintentar conexión</button>
+                <h1 style="font-size: 32px; margin-bottom: 20px;">${escapeHtml(title)}</h1>
+                <p style="color: #94a3b8; font-size: 18px; line-height: 1.6; margin-bottom: 30px;">${escapeHtml(message)}</p>
+                <button id="btn-deleted-logout" class="btn-login" style="width: 100%;">Cerrar sesión</button>
             </div>
         </div>
     `;
+    const btn = document.getElementById('btn-deleted-logout');
+    if (btn) btn.addEventListener('click', () => { auth.signOut().finally(() => location.reload()); });
 }
 
 // --- Auth States ---
@@ -481,16 +791,13 @@ async function handleUserLogin(user) {
             await userDocRef.update({ phoneNumber: currentUserData.phoneNumber });
         }
 
-        // Check Disabled Status
-        if (currentUserData.disabled === true) {
-            showBanScreen("Cuenta Desactivada", "Tu cuenta ha sido desactivada por un administrador. Contacta con un SuperAdmin para solicitar el acceso.");
+        // Check Disabled / Ban Status (muestra overlay en la misma pestaña con chat de desbloqueo)
+        const blockInfo = getBlockInfo(currentUserData);
+        if (blockInfo) {
+            showAccountBlocked(blockInfo, true);
             return;
         }
-
-        // Check Ban Status
-        if (checkBanStatus(currentUserData)) {
-            return;
-        }
+        hideAccountBlocked();
         await updateUserStatus("online");
     }
 
@@ -583,7 +890,7 @@ function isUserOnline(u) {
 }
 
 function presenceHeartbeat() {
-    if (!auth.currentUser || isUserBanned) return;
+    if (!auth.currentUser || isUserBanned || isAccountBlocked) return;
     if (!chatScreen.classList.contains('active')) return;          // en la pantalla de login no se está "en línea"
     if (document.visibilityState !== 'visible') return;           // pestaña oculta
     if (idleModal.classList.contains('active')) return;           // aviso de inactividad en pantalla
@@ -650,6 +957,7 @@ function showLoginScreen() {
     groupsListenerActive = false;
     stopParentalWatch();
     stopTimeRequestsWatch();
+    hideAccountBlocked();
     lastUsageTick = 0;
     lastActivatedChatUid = null;
     draftsCache = null;
@@ -857,6 +1165,10 @@ function resetAdminForm() {
     adminFormSubmit.textContent = "Registrar Usuario";
     adminFormCancel.style.display = "none";
     document.getElementById('new-user-email').disabled = false;
+    const aliasField = document.getElementById('new-user-alias');
+    if (aliasField) aliasField.value = '';
+    const resetBox = document.getElementById('edit-password-reset-box');
+    if (resetBox) resetBox.style.display = 'none';
     passwordContainer.style.display = "block";
     newUserPassword.required = true;
     newUserPassword.type = "password";
@@ -897,9 +1209,9 @@ function renderAdminUserList() {
 
         // Encender/Apagar: solo super_admin, no puede apagarse a sí mismo ni a otros super_admin
         if (isSuperAdmin && !isSelf && !targetIsSuperAdmin) {
-            const powerColor = isDisabled ? '#22c55e' : '#f43f5e';
-            const powerIcon = isDisabled ? 'fa-toggle-on' : 'fa-toggle-off';
-            const powerTitle = isDisabled ? 'Activar usuario' : 'Desactivar usuario';
+            const powerColor = isDisabled ? '#f43f5e' : '#22c55e';
+            const powerIcon = isDisabled ? 'fa-toggle-off' : 'fa-toggle-on';
+            const powerTitle = isDisabled ? 'Activar usuario (ahora desactivado)' : 'Desactivar usuario (ahora activo)';
             actions += `<i class="fas ${powerIcon}" onclick="toggleUserDisabled('${user.uid}', ${isDisabled})" style="color: ${powerColor}; font-size: 20px;" title="${powerTitle}"></i>`;
         }
 
@@ -914,11 +1226,14 @@ function renderAdminUserList() {
         actions += `</div>`;
 
         const disabledBadge = isDisabled ? `<span class="role-badge" style="background:#f43f5e;">desactivado</span>` : '';
+        const aliasBadge = (user.alias && user.alias.trim())
+            ? ` <span style="font-size:12px;color:var(--primary-dark);">(${escapeHtml(user.alias.trim())})</span>`
+            : '';
 
         item.innerHTML = `
             <div>
-                <strong>${user.name}</strong> <span style="font-size:12px;color:var(--text-secondary)">(${user.email})</span>
-                <span class="role-badge ${roleClass}">${user.role}</span>
+                <strong>${escapeHtml(user.name)}</strong>${aliasBadge} <span style="font-size:12px;color:var(--text-secondary)">(${escapeHtml(user.email)})</span>
+                <span class="role-badge ${roleClass}">${escapeHtml(user.role)}</span>
                 ${disabledBadge}
             </div>
             ${actions}
@@ -938,16 +1253,42 @@ window.startEditUser = (uid) => {
     adminFormCancel.style.display = "block";
 
     document.getElementById('new-user-name').value = user.name;
+    const aliasField = document.getElementById('new-user-alias');
+    if (aliasField) aliasField.value = user.alias || '';
     document.getElementById('new-user-email').value = user.email;
     document.getElementById('new-user-email').disabled = true;
     document.getElementById('new-user-role').value = user.role;
 
-    // V2 FIX: Never display or load stored passwords.
-    // Passwords are managed exclusively by Firebase Auth.
+    // Firebase Auth no permite leer contraseñas existentes; se ofrece enviar enlace de restablecimiento.
     passwordContainer.style.display = "none";
     newUserPassword.required = false;
     newUserPassword.value = "";
+    const resetBox = document.getElementById('edit-password-reset-box');
+    const resetBtn = document.getElementById('btn-admin-send-reset');
+    if (resetBox && resetBtn) {
+        resetBox.style.display = 'block';
+        resetBtn.dataset.email = user.email;
+    }
 };
+
+(function setupAdminResetButton() {
+    const resetBtn = document.getElementById('btn-admin-send-reset');
+    if (!resetBtn) return;
+    resetBtn.addEventListener('click', async () => {
+        const email = resetBtn.dataset.email;
+        if (!email) return;
+        const origHtml = resetBtn.innerHTML;
+        resetBtn.disabled = true;
+        resetBtn.textContent = 'Enviando enlace...';
+        try {
+            const res = await sendPasswordReset(email, { silent: true });
+            showToast(res.message, 5000);
+        } finally {
+            resetBtn.disabled = false;
+            resetBtn.innerHTML = origHtml;
+        }
+    });
+})();
 
 
 // ---- Crear cuentas sin cerrar la sesión del administrador (v3.4.15) ----
@@ -1027,10 +1368,13 @@ window.toggleUserDisabled = async (uid, currentlyDisabled) => {
     if (!confirm(`¿Seguro que quieres ${action} este usuario?`)) return;
     try {
         await db.collection("users").doc(uid).update({
-            disabled: !currentlyDisabled
+            disabled: !currentlyDisabled,
+            status: "offline"
         });
+        showToast(currentlyDisabled ? "✅ Usuario activado" : "🔒 Usuario desactivado");
         renderAdminUserList();
     } catch (e) {
+        console.error("Error al cambiar estado del usuario:", e);
         alert("Error: " + e.message);
     }
 };
@@ -1051,15 +1395,23 @@ window.resetStrikes = async (uid) => {
 adminCreateForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const name = document.getElementById('new-user-name').value.trim();
+    const aliasField = document.getElementById('new-user-alias');
+    const alias = aliasField ? aliasField.value.trim() : '';
     const email = document.getElementById('new-user-email').value.trim();
     const password = newUserPassword.value;
     const role = document.getElementById('new-user-role').value;
 
     try {
         if (editingUserId) {
-            // V2 FIX: Only update name and role — never store or touch passwords.
-            const updateData = { name: name, role: role };
+            // V2 FIX: Only update name, alias and role — never store or touch passwords.
+            const updateData = { name: name, alias: alias, role: role };
             await db.collection("users").doc(editingUserId).update(updateData);
+            if (currentUserData && editingUserId === currentUserData.uid) {
+                currentUserData.name = name;
+                currentUserData.alias = alias;
+                currentUserData.role = role;
+                showChatScreen();
+            }
             alert("Usuario actualizado");
         } else {
             // v3.4.15: la cuenta se crea con una SEGUNDA instancia de Firebase, así tu sesión
@@ -1078,7 +1430,7 @@ adminCreateForm.addEventListener('submit', async (e) => {
 
             // Nunca se guarda la contraseña en Firestore.
             try {
-                await db.collection("users").doc(newUid).set({
+                const newUserDoc = {
                     uid: newUid,
                     email: email,
                     name: name,
@@ -1086,7 +1438,9 @@ adminCreateForm.addEventListener('submit', async (e) => {
                     status: "offline",
                     phoneNumber: await generateUniquePhoneNumber(),
                     lastSeen: firebase.firestore.FieldValue.serverTimestamp()
-                });
+                };
+                if (alias) newUserDoc.alias = alias;
+                await db.collection("users").doc(newUid).set(newUserDoc);
             } catch (e2) {
                 throw new Error("La cuenta de acceso se creó, pero no se pudo guardar su ficha (" + e2.message + "). Bórrala en Firebase → Authentication → Usuarios y vuelve a crearla.");
             }
@@ -1125,6 +1479,13 @@ function setupUsersListener() {
                 }
             } else {
                 currentUserData = { uid: doc.id, ...doc.data() };
+                // v3.4.21: aplicar bloqueo / desactivación y desbloqueo en tiempo real
+                const liveBlock = getBlockInfo(currentUserData);
+                if (liveBlock) {
+                    showAccountBlocked(liveBlock, false);
+                } else if (isAccountBlocked) {
+                    hideAccountBlocked();
+                }
             }
         });
         renderContacts();
@@ -1412,14 +1773,25 @@ loginForm.addEventListener('submit', async (e) => {
 });
 
 // --- Password Reset ---
+function showResetStatus(text, isError = false) {
+    if (!forgotPasswordBtn || !forgotPasswordBtn.parentElement) return;
+    let statusEl = document.getElementById('reset-password-status');
+    if (!statusEl) {
+        statusEl = document.createElement('div');
+        statusEl.id = 'reset-password-status';
+        forgotPasswordBtn.parentElement.appendChild(statusEl);
+    }
+    statusEl.className = 'reset-status ' + (isError ? 'error' : 'success');
+    statusEl.textContent = text;
+}
+
 if (forgotPasswordBtn) {
     forgotPasswordBtn.addEventListener('click', async (e) => {
         e.preventDefault();
 
         // Use the email already typed in the login form, or ask inline
-        let email = emailInput.value.trim();
+        const email = emailInput.value.trim();
         if (!email) {
-            // Show a simple inline input below the forgot-password link instead of prompt()
             const existingBox = document.getElementById('reset-email-box');
             if (existingBox) { existingBox.remove(); return; }
 
@@ -1428,37 +1800,75 @@ if (forgotPasswordBtn) {
             box.style.cssText = 'margin-top:10px; display:flex; gap:8px; align-items:center;';
             box.innerHTML = `
                 <input type="email" id="reset-email-input" placeholder="Tu correo electrónico"
-                    style="flex:1; padding:8px 12px; border-radius:8px; border:1px solid var(--border); background:var(--input-bg); color:var(--text-primary); font-size:14px;">
-                <button id="reset-email-send" class="btn-login" style="padding:8px 14px; font-size:13px;">Enviar</button>
+                    style="flex:1; padding:8px 12px; border-radius:8px; border:1px solid var(--border-color); background:var(--input-bg); color:var(--text-primary); font-size:14px;">
+                <button type="button" id="reset-email-send" class="btn-login" style="padding:8px 14px; font-size:13px;">Enviar</button>
             `;
             forgotPasswordBtn.parentElement.appendChild(box);
-            document.getElementById('reset-email-input').focus();
+            const resetInput = document.getElementById('reset-email-input');
+            const resetSendBtn = document.getElementById('reset-email-send');
+            resetInput.focus();
 
-            document.getElementById('reset-email-send').addEventListener('click', async () => {
-                const val = document.getElementById('reset-email-input').value.trim();
-                if (!val) return;
-                box.remove();
-                await sendPasswordReset(val);
+            const submitInlineReset = async () => {
+                const val = resetInput.value.trim();
+                if (!val) {
+                    showResetStatus('Introduce tu correo electrónico.', true);
+                    resetInput.focus();
+                    return;
+                }
+                resetSendBtn.disabled = true;
+                resetSendBtn.textContent = 'Enviando...';
+                const res = await sendPasswordReset(val, { silent: true });
+                showResetStatus(res.message, !res.ok);
+                if (res.ok) box.remove();
+                else {
+                    resetSendBtn.disabled = false;
+                    resetSendBtn.textContent = 'Enviar';
+                }
+            };
+
+            resetSendBtn.addEventListener('click', submitInlineReset);
+            resetInput.addEventListener('keydown', (ev) => {
+                if (ev.key === 'Enter') {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    submitInlineReset();
+                }
             });
             return;
         }
-        await sendPasswordReset(email);
+        const res = await sendPasswordReset(email, { silent: true });
+        showResetStatus(res.message, !res.ok);
     });
 }
 
-async function sendPasswordReset(email) {
+async function sendPasswordReset(email, options = {}) {
+    const cleanEmail = String(email || '').trim();
+    if (!cleanEmail) {
+        const msg = 'Introduce un correo electrónico válido.';
+        if (!options.silent) alert(msg);
+        return { ok: false, message: msg };
+    }
     try {
-        await auth.sendPasswordResetEmail(email);
-        alert(`Si el correo "${email}" está registrado, recibirás un enlace para restablecer tu contraseña. Revisa también tu carpeta de SPAM.`);
+        await auth.sendPasswordResetEmail(cleanEmail);
+        const msg = `Si el correo "${cleanEmail}" está registrado, recibirás un enlace para restablecer tu contraseña. Revisa también tu carpeta de SPAM.`;
+        if (!options.silent) alert(msg);
+        return { ok: true, message: msg };
     } catch (e) {
         console.error("Error al enviar correo de recuperación:", e);
+        let msg;
         if (e.code === 'auth/user-not-found') {
-            alert("Este correo no está registrado en el sistema.");
+            msg = "Este correo no está registrado en el sistema.";
         } else if (e.code === 'auth/invalid-email') {
-            alert("El formato del correo introducido no es válido.");
+            msg = "El formato del correo introducido no es válido.";
+        } else if (e.code === 'auth/too-many-requests') {
+            msg = "Demasiados intentos seguidos. Espera unos minutos e inténtalo de nuevo.";
+        } else if (e.code === 'auth/network-request-failed') {
+            msg = "Sin conexión a internet. Comprueba tu red e inténtalo de nuevo.";
         } else {
-            alert("Error al enviar el correo de recuperación: " + e.message);
+            msg = "Error al enviar el correo de recuperación: " + e.message;
         }
+        if (!options.silent) alert(msg);
+        return { ok: false, message: msg };
     }
 }
 
@@ -1828,7 +2238,7 @@ messageInput.addEventListener('input', () => {
 
 async function sendMessage(overrideText = null, type = 'text', audioOnly = false, extra = null) {
     const text = overrideText || messageInput.value.trim();
-    if (!text || !activeChatUser || parentalLocked) return;
+    if (!text || !activeChatUser || parentalLocked || isAccountBlocked) return;
 
     // Profanity Check (sólo para texto)
     if (type === 'text' && hasProfanity(text)) {
@@ -3498,7 +3908,12 @@ function stopParentalWatch() {
     hideTimeWarning();
     hideParentalLock();
 }
+function getTodayBonus(parental, key) {
+    if (!parental || parental.bonusDate !== key) return 0;
+    return (typeof parental.bonusMinutes === 'number' && parental.bonusMinutes > 0) ? parental.bonusMinutes : 0;
+}
 function checkParentalLimits() {
+    if (isAccountBlocked) { hideParentalLock(); hideTimeWarning(); return; }
     if (!auth.currentUser || !currentUserData || currentUserData.role === 'super_admin') { hideParentalLock(); hideTimeWarning(); return; }
     if (!parentalData || parentalData.enabled === false) { hideParentalLock(); hideTimeWarning(); return; }
     const now = new Date();
@@ -3513,10 +3928,12 @@ function checkParentalLimits() {
     }
     const limit = parentalData.limits ? parentalData.limits[String(now.getDay())] : undefined;
     if (typeof limit === 'number') {
-        const left = limit * 60 - usageTodaySeconds;
+        const bonus = getTodayBonus(parentalData, key);
+        const effectiveLimit = limit + bonus;
+        const left = effectiveLimit * 60 - usageTodaySeconds;
         if (left <= 0) { hideTimeWarning(); showParentalLock('time'); return; }
         if (left <= TIME_WARNING_SECONDS) {
-            const wk = key + '|' + limit; // si le amplían o reducen el tiempo, vuelve a avisar
+            const wk = key + '|' + effectiveLimit; // si le amplían o reducen el tiempo, vuelve a avisar
             if (parentalWarnedKey !== wk) { parentalWarnedKey = wk; showTimeWarning(left); }
             else if (timeWarningVisible()) updateTimeWarningText(left);
         } else {
@@ -3722,8 +4139,8 @@ function startActivityRefresh() {
         if (!adminModal.classList.contains('active')) return;
         if (activityState.view === 'list') { showActivityList(true); return; }
         const u = activityState.ui;
-        // No se refresca el detalle mientras se está escribiendo en algún formulario
-        if (activityState.uid && u && !u.customOpen && !u.windowOpen && !u.removeOpen && !u.creatingPw) showActivityDetail(activityState.uid, true);
+        // No se refresca el detalle mientras se está escribiendo o ajustando el tiempo extra
+        if (activityState.uid && u && !u.customOpen && !u.extraCustomOpen && !u.windowOpen && !u.removeOpen && !u.creatingPw && u.mode !== 'request') showActivityDetail(activityState.uid, true);
     }, 60000);
 }
 function stopActivityRefresh() {
@@ -3789,10 +4206,20 @@ async function showActivityList(quiet) {
     }
 }
 
-function defaultActivityUi() {
-    return { weekday: new Date().getDay(), customOpen: false, windowOpen: false, removeOpen: false, creatingPw: false, msg: '' };
+function defaultActivityUi(mode) {
+    return {
+        mode: mode === 'request' ? 'request' : 'normal',
+        extraMinutes: 30,
+        extraCustomOpen: false,
+        weekday: new Date().getDay(),
+        customOpen: false,
+        windowOpen: false,
+        removeOpen: false,
+        creatingPw: false,
+        msg: ''
+    };
 }
-async function showActivityDetail(uid, quiet) {
+async function showActivityDetail(uid, quiet, mode) {
     activityState.view = 'detail';
     activityState.uid = uid;
     const root = document.getElementById('activity-content');
@@ -3806,7 +4233,11 @@ async function showActivityDetail(uid, quiet) {
         if (activityState.view !== 'detail' || activityState.uid !== uid) return;
         const byDate = {};
         uSnap.forEach(d => { const v = d.data(); if (v && v.date) byDate[v.date] = v.seconds || 0; });
-        activityState.ui = (quiet && activityState.ui) ? activityState.ui : defaultActivityUi();
+        if (quiet && activityState.ui) {
+            if (mode) activityState.ui.mode = mode === 'request' ? 'request' : 'normal';
+        } else {
+            activityState.ui = defaultActivityUi(mode);
+        }
         activityState.data = { byDate: byDate, parental: pDoc.exists ? pDoc.data() : null };
         renderActivityDetail();
         if (uSnap.metadata && uSnap.metadata.fromCache) {
@@ -3814,7 +4245,7 @@ async function showActivityDetail(uid, quiet) {
             root.insertBefore(w2, root.firstChild);
         }
     } catch (e) {
-        showActivityError(e, () => showActivityDetail(uid));
+        showActivityError(e, () => showActivityDetail(uid, false, mode));
     }
 }
 
@@ -3825,6 +4256,7 @@ function renderActivityDetail() {
     const user = getUserById(uid) || { name: 'Usuario' };
     const byDate = activityState.data.byDate;
     const parental = activityState.data.parental;
+    const ui = activityState.ui || defaultActivityUi();
 
     const back = mkEl('button', 'activity-back', '← Volver a la lista');
     back.type = 'button';
@@ -3833,16 +4265,32 @@ function renderActivityDetail() {
 
     const card = mkEl('div', 'activity-card');
     card.appendChild(mkEl('h3', 'activity-username', user.name));
-    if (timeRequests[uid]) card.appendChild(mkEl('div', 'activity-request-note', '⏱️ ' + user.name + ' ' + (REQUEST_REASONS[timeRequests[uid].reason] || 'pide más tiempo') + '. Al cambiarle el tiempo o el horario, la solicitud desaparece.'));
+    if (timeRequests[uid]) {
+        const note = mkEl('div', 'activity-request-note');
+        note.appendChild(mkEl('div', '', '⏱️ ' + user.name + ' ' + (REQUEST_REASONS[timeRequests[uid].reason] || 'pide más tiempo') + '.'));
+        if (ui.mode !== 'request' && parental && parental.enabled !== false) {
+            const actions = mkEl('div', 'activity-request-actions');
+            const grantBtn = mkEl('button', '', '⏱️ Dar tiempo extra para hoy');
+            grantBtn.type = 'button';
+            grantBtn.addEventListener('click', () => { ui.mode = 'request'; ui.extraMinutes = 30; ui.msg = ''; renderActivityDetail(); });
+            actions.appendChild(grantBtn);
+            note.appendChild(actions);
+        }
+        card.appendChild(note);
+    }
     renderParentalSection(card, uid, parental, byDate);
 
     const today = new Date();
+    const todayKey = dateKey(today);
     const days = mkEl('div', 'activity-days');
     for (let i = 0; i < 14; i++) {
         const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
-        const secs = byDate[dateKey(d)] || 0;
-        const lim = (parental && parental.enabled !== false && parental.limits) ? parental.limits[String(d.getDay())] : undefined;
-        const row = mkEl('div', 'activity-day-row' + (typeof lim === 'number' && secs > lim * 60 ? ' over' : ''));
+        const dk = dateKey(d);
+        const secs = byDate[dk] || 0;
+        const baseLim = (parental && parental.enabled !== false && parental.limits) ? parental.limits[String(d.getDay())] : undefined;
+        const bonus = (i === 0 && parental && parental.enabled !== false) ? getTodayBonus(parental, todayKey) : 0;
+        const effLim = typeof baseLim === 'number' ? baseLim + bonus : undefined;
+        const row = mkEl('div', 'activity-day-row' + (typeof effLim === 'number' && secs > effLim * 60 ? ' over' : ''));
         const label = mkEl('span', 'activity-day-label', DAY_NAMES[d.getDay()] + ' ' + d.getDate() + ' ');
         label.appendChild(mkEl('small', '', MONTH_SHORT[d.getMonth()] + (i === 0 ? ' · hoy' : '')));
         row.appendChild(label);
@@ -3854,7 +4302,7 @@ function renderActivityDetail() {
 }
 
 // v3.4.18: al guardar, la pantalla se actualiza AL INSTANTE y el guardado va por detrás (si falla, se vuelve a lo real)
-async function saveParentalFields(uid, fields) {
+async function saveParentalFields(uid, fields, opts) {
     const d = activityState.data;
     if (d && d.parental) {
         const p = Object.assign({}, d.parental, { limits: Object.assign({}, d.parental.limits || {}) });
@@ -3870,7 +4318,7 @@ async function saveParentalFields(uid, fields) {
         await showActivityDetail(uid, true).catch(() => { });
         throw e;
     }
-    clearTimeRequest(uid); // al darle tiempo, su solicitud queda atendida y desaparece
+    if (!opts || opts.clearRequest !== false) clearTimeRequest(uid); // al darle tiempo o cambiar horario, su solicitud queda atendida
 }
 async function enableParental(uid) {
     const limits = {};
@@ -3947,7 +4395,7 @@ function renderTimeRequests() {
         if (activityState.view === 'detail' && au && activityState.data && adminModal.classList.contains('active')) {
             const has = !!document.querySelector('.activity-request-note');
             if (has && !timeRequests[au]) { document.querySelector('.activity-request-note').remove(); }
-            else if (!has && timeRequests[au] && ui && !ui.customOpen && !ui.windowOpen && !ui.removeOpen && !ui.creatingPw) renderActivityDetail();
+            else if (!has && timeRequests[au] && ui && !ui.customOpen && !ui.extraCustomOpen && !ui.windowOpen && !ui.removeOpen && !ui.creatingPw && ui.mode !== 'request') renderActivityDetail();
         }
     } catch (e) { /* solo adorno */ }
     const ids = Object.keys(timeRequests).sort((a, b) => requestMillis(timeRequests[a]) - requestMillis(timeRequests[b]));
@@ -3978,7 +4426,7 @@ function renderTimeRequests() {
 function openTimeRequest(uid) {
     if (!adminModal.classList.contains('active')) btnAdminPanel.click();
     showAdminTab('activity');
-    showActivityDetail(uid);
+    showActivityDetail(uid, false, 'request');
 }
 function dismissTimeRequest(uid) {
     db.collection('timeRequests').doc(uid).delete().catch((e) => console.warn('No se pudo descartar:', e.message));
@@ -4025,9 +4473,148 @@ function renderParentalSection(container, uid, parental, byDate) {
         return;
     }
 
+    const todayNow = new Date();
+    const todayKey = dateKey(todayNow);
+    const todayWd = todayNow.getDay();
+    const todayBaseLimit = parental.limits ? parental.limits[String(todayWd)] : undefined;
+    const todayBonus = getTodayBonus(parental, todayKey);
+    const usedToday = byDate[todayKey] || 0;
+
+    // ── Modo "Solicitud de más tiempo": la barrita da tiempo EXTRA solo para hoy ──
+    if (ui.mode === 'request') {
+        const modeBar = mkEl('div', 'extra-time-mode-bar');
+        modeBar.appendChild(mkEl('div', 'parental-active', '⏱️ Dar tiempo extra para hoy'));
+        const switchBtn = mkEl('button', 'activity-back', '📅 Editar horario semanal');
+        switchBtn.type = 'button';
+        switchBtn.style.padding = '0';
+        switchBtn.addEventListener('click', () => { ui.mode = 'normal'; ui.msg = ''; renderActivityDetail(); });
+        modeBar.appendChild(switchBtn);
+        sec.appendChild(modeBar);
+
+        const baseText = typeof todayBaseLimit === 'number' ? formatLimit(todayBaseLimit) : 'Sin límite';
+        const usedLine = 'Hoy ha usado ' + formatDuration(usedToday) +
+            (typeof todayBaseLimit === 'number'
+                ? ' (límite normal ' + baseText + (todayBonus > 0 ? ' + ' + formatDuration(todayBonus * 60) + ' extra' : '') + ')'
+                : '');
+        sec.appendChild(mkEl('div', 'parental-used', usedLine));
+
+        const chosenExtra = (typeof ui.extraMinutes === 'number' && ui.extraMinutes >= 0) ? ui.extraMinutes : 30;
+        const bigExtra = mkEl('div', 'parental-big', '+' + formatDuration(chosenExtra * 60) + ' extra hoy');
+        sec.appendChild(bigExtra);
+
+        const previewLine = mkEl('div', 'parental-help');
+        const updateExtraPreview = (extraMin) => {
+            bigExtra.textContent = '+' + formatDuration(extraMin * 60) + ' extra hoy';
+            if (typeof todayBaseLimit === 'number') {
+                const newTotal = todayBaseLimit + todayBonus + extraMin;
+                previewLine.textContent = 'Total hoy: ' + formatLimit(newTotal) + ' (no cambia su horario semanal de los ' + DAY_NAMES[todayWd].toLowerCase() + 's).';
+            } else {
+                previewLine.textContent = 'No cambia su horario semanal. Mañana volverá a su límite normal.';
+            }
+        };
+        updateExtraPreview(chosenExtra);
+        sec.appendChild(previewLine);
+
+        const slider = mkEl('input', 'parental-slider');
+        slider.type = 'range'; slider.min = '0'; slider.max = '480'; slider.step = '15';
+        slider.value = String(Math.min(480, Math.round(chosenExtra / 15) * 15));
+        slider.addEventListener('input', () => {
+            ui.extraMinutes = Number(slider.value);
+            updateExtraPreview(ui.extraMinutes);
+        });
+        sec.appendChild(slider);
+        const scale = mkEl('div', 'parental-scale');
+        ['0', '1 h', '2 h', '3 h', '4 h', '5 h', '6 h', '7 h', '8 h'].forEach(t => scale.appendChild(mkEl('span', '', t)));
+        sec.appendChild(scale);
+
+        const giveBtn = mkEl('button', 'btn-login parental-btn', '✅ Dar tiempo extra');
+        giveBtn.type = 'button';
+        giveBtn.addEventListener('click', async () => {
+            const addMin = Math.round(Number(ui.extraMinutes || 0));
+            if (addMin <= 0) { ui.msg = 'Elige cuántos minutos extra quieres dar (mayor que 0).'; renderActivityDetail(); return; }
+            try {
+                giveBtn.disabled = true;
+                ui.msg = '';
+                const newBonusTotal = todayBonus + addMin;
+                await saveParentalFields(uid, { bonusDate: todayKey, bonusMinutes: newBonusTotal }, { clearRequest: true });
+                showToast('✅ +' + formatDuration(addMin * 60) + ' extra concedidos para hoy');
+                ui.extraMinutes = 30;
+            } catch (e) {
+                ui.msg = 'Error: ' + e.message;
+                renderActivityDetail();
+            }
+        });
+        sec.appendChild(giveBtn);
+
+        // Opción para escribir minutos extra exactos (ej. 20 min)
+        const cBtn = mkEl('button', 'btn-secondary parental-btn', '⏱️ Personalizar minutos extra');
+        cBtn.type = 'button';
+        cBtn.addEventListener('click', () => { ui.extraCustomOpen = !ui.extraCustomOpen; renderActivityDetail(); });
+        sec.appendChild(cBtn);
+        if (ui.extraCustomOpen) {
+            const row = mkEl('div', 'parental-inline');
+            const n = mkEl('input'); n.type = 'number'; n.min = '1'; n.max = '1440'; n.step = '1';
+            n.placeholder = 'Minutos extra (ej. 20)'; n.value = String(chosenExtra);
+            const ok = mkEl('button', 'btn-login', 'Dar'); ok.type = 'button';
+            const msg = mkEl('div', 'parental-msg');
+            ok.addEventListener('click', async () => {
+                const v = Number(n.value);
+                if (n.value === '' || !Number.isInteger(v) || v < 1 || v > 1440) { msg.textContent = 'Escribe un número entero entre 1 y 1440.'; return; }
+                try {
+                    ok.disabled = true;
+                    ui.extraCustomOpen = false;
+                    await saveParentalFields(uid, { bonusDate: todayKey, bonusMinutes: todayBonus + v }, { clearRequest: true });
+                    showToast('✅ +' + formatDuration(v * 60) + ' extra concedidos para hoy');
+                } catch (e) { ui.msg = 'Error: ' + e.message; renderActivityDetail(); }
+            });
+            row.appendChild(n); row.appendChild(ok);
+            sec.appendChild(row); sec.appendChild(msg);
+        }
+
+        if (todayBonus > 0) {
+            const clearBonusBtn = mkEl('button', 'btn-secondary parental-btn', 'Quitar los ' + formatDuration(todayBonus * 60) + ' extra de hoy');
+            clearBonusBtn.type = 'button';
+            clearBonusBtn.addEventListener('click', async () => {
+                try {
+                    await saveParentalFields(uid, { bonusDate: todayKey, bonusMinutes: 0 }, { clearRequest: false });
+                    showToast('Tiempo extra de hoy eliminado');
+                } catch (e) { ui.msg = 'Error: ' + e.message; renderActivityDetail(); }
+            });
+            sec.appendChild(clearBonusBtn);
+        }
+
+        // También acceso rápido al horario por si la solicitud era por estar fuera de hora
+        const wBtn = mkEl('button', 'btn-secondary parental-btn', '🕐 Cambiar horario permitido');
+        wBtn.type = 'button';
+        wBtn.addEventListener('click', () => { ui.windowOpen = !ui.windowOpen; renderActivityDetail(); });
+        sec.appendChild(wBtn);
+        sec.appendChild(mkEl('div', 'parental-used', 'Ahora: de ' + (parental.from || '--:--') + ' a ' + (parental.to || '--:--') + ' (todos los días)'));
+        if (ui.windowOpen) {
+            const row = mkEl('div', 'parental-inline');
+            const f = mkEl('input'); f.type = 'time'; f.value = parental.from || '08:00';
+            const t = mkEl('input'); t.type = 'time'; t.value = parental.to || '21:00';
+            const ok = mkEl('button', 'btn-login', 'Guardar'); ok.type = 'button';
+            const msg = mkEl('div', 'parental-msg');
+            ok.addEventListener('click', async () => {
+                const a = timeToMin(f.value), b = timeToMin(t.value);
+                if (a === null || b === null) { msg.textContent = 'Elige las dos horas.'; return; }
+                if (a >= b) { msg.textContent = 'La hora de inicio debe ser antes que la de fin.'; return; }
+                try { ui.windowOpen = false; await saveParentalFields(uid, { from: f.value, to: t.value }, { clearRequest: true }); }
+                catch (e) { ui.msg = 'Error: ' + e.message; renderActivityDetail(); }
+            });
+            row.appendChild(f); row.appendChild(mkEl('span', 'parental-to', 'a')); row.appendChild(t); row.appendChild(ok);
+            sec.appendChild(row); sec.appendChild(msg);
+        }
+
+        if (ui.msg) sec.appendChild(mkEl('div', 'parental-msg', ui.msg));
+        container.appendChild(sec);
+        return;
+    }
+
+    // ── Modo normal: editar límite semanal recurrente (L-D) ──
     const wd = ui.weekday;
     const limitRaw = parental.limits ? parental.limits[String(wd)] : undefined;
-    sec.appendChild(mkEl('div', 'parental-active', '🛡️ Control parental activo'));
+    sec.appendChild(mkEl('div', 'parental-active', '🛡️ Control parental activo (horario semanal)'));
 
     // Días de la semana (lunes primero)
     const chips = mkEl('div', 'parental-days');
@@ -4042,9 +4629,11 @@ function renderParentalSection(container, uid, parental, byDate) {
     // Tiempo de ese día, en grande
     const big = mkEl('div', 'parental-big', DAY_NAMES[wd] + ': ' + formatLimit(limitRaw));
     sec.appendChild(big);
-    if (wd === new Date().getDay()) {
-        sec.appendChild(mkEl('div', 'parental-used', 'Hoy ha usado ' + formatDuration(byDate[dateKey()] || 0) +
-            (typeof limitRaw === 'number' ? ' de ' + formatLimit(limitRaw) : '')));
+    if (wd === todayWd) {
+        sec.appendChild(mkEl('div', 'parental-used', 'Hoy ha usado ' + formatDuration(usedToday) +
+            (typeof limitRaw === 'number'
+                ? ' de ' + formatLimit(limitRaw + todayBonus) + (todayBonus > 0 ? ' (normal ' + formatLimit(limitRaw) + ' + ' + formatDuration(todayBonus * 60) + ' extra)' : '')
+                : '')));
     }
     const dn = DAY_NAMES[wd].toLowerCase();
     sec.appendChild(mkEl('div', 'parental-help', 'Se repite todos los ' + (dn.endsWith('s') ? dn : dn + 's') + '.'));
@@ -4055,7 +4644,7 @@ function renderParentalSection(container, uid, parental, byDate) {
     slider.value = String(Math.min(480, Math.round((typeof limitRaw === 'number' ? limitRaw : 0) / 30) * 30));
     slider.addEventListener('input', () => { big.textContent = DAY_NAMES[wd] + ': ' + formatLimit(Number(slider.value)); });
     slider.addEventListener('change', async () => {
-        try { await saveParentalFields(uid, { ['limits.' + wd]: Number(slider.value) }); }
+        try { await saveParentalFields(uid, { ['limits.' + wd]: Number(slider.value) }, { clearRequest: false }); }
         catch (e) { ui.msg = 'Error: ' + e.message; renderActivityDetail(); }
     });
     sec.appendChild(slider);
