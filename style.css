@@ -3083,3 +3083,126 @@ img, video, canvas { max-width: 100%; }
 
 /* Las notificaciones de "pide más tiempo" no tapan el panel de administración cuando está abierto */
 body:has(#admin-modal.active) #time-requests { display: none !important; }
+
+/* ═══ v3.4.20: borradores, programados, juegos, cumpleaños y Navidad ═══ */
+
+/* Menú "+" */
+#plus-btn { font-size: 22px; color: #aebac1; cursor: pointer; }
+#plus-btn:hover { color: var(--primary); }
+.plus-menu {
+    display: none; position: absolute; left: 10px; bottom: calc(100% + 6px); z-index: 30;
+    background: var(--bg-panel); border: 1px solid var(--border-color); border-radius: 14px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25); padding: 6px; min-width: 220px; flex-direction: column; gap: 2px;
+}
+.plus-menu.active { display: flex; }
+.plus-menu button {
+    background: none; border: none; text-align: left; padding: 12px 14px; font-size: 15px; border-radius: 10px;
+    cursor: pointer; color: var(--text-primary); font-family: inherit;
+}
+.plus-menu button:hover, .plus-menu button:active { background: var(--bg-color); }
+
+/* Borradores */
+.draft-tag { color: #dc2626; font-weight: 600; }
+
+/* Mensajes programados */
+.sched-tag {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; margin-bottom: 4px;
+    padding: 4px 8px; border-radius: 8px; background: rgba(255, 255, 255, 0.25); font-weight: 600;
+}
+.sched-cancel {
+    background: rgba(0, 0, 0, 0.25); color: #fff; border: none; border-radius: 10px; padding: 2px 10px;
+    font-size: 12px; cursor: pointer; font-family: inherit;
+}
+.schedule-preview {
+    background: var(--bg-color); border-left: 4px solid var(--primary); border-radius: 8px; padding: 10px 12px;
+    margin-bottom: 12px; font-size: 14px; overflow-wrap: anywhere; white-space: pre-wrap;
+}
+.schedule-options { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+.schedule-chip {
+    background: var(--bg-color); border: 2px solid var(--border-color); color: var(--text-primary);
+    padding: 11px 14px; border-radius: 12px; font-size: 15px; cursor: pointer; text-align: left; font-family: inherit;
+}
+.schedule-chip.selected { border-color: var(--primary); background: rgba(66, 165, 245, 0.15); font-weight: 600; }
+#schedule-custom { width: 100%; padding: 10px; border-radius: 10px; border: 1px solid var(--border-color); background: var(--bg-panel); color: var(--text-primary); }
+.schedule-label { font-size: 13px; color: var(--text-secondary); margin: 6px 0; display: block; }
+.schedule-msg { color: #dc2626; font-size: 13px; min-height: 18px; margin: 8px 0; }
+
+/* Juegos */
+.game-choices { display: flex; flex-direction: column; gap: 10px; }
+.game-choice {
+    display: flex; align-items: center; gap: 14px; padding: 16px; border-radius: 14px; font-size: 17px; font-weight: 600;
+    background: var(--bg-color); border: 2px solid var(--border-color); color: var(--text-primary); cursor: pointer; font-family: inherit;
+    text-align: left;
+}
+.game-choice:hover, .game-choice:active { border-color: var(--primary); }
+.game-choice .gc-icon { font-size: 30px; }
+.game-box { min-width: 210px; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 4px 2px; }
+.game-title { font-weight: 700; font-size: 15px; }
+.game-players { font-size: 12px; opacity: 0.85; text-align: center; }
+.game-status { font-size: 14px; font-weight: 600; text-align: center; }
+.ttt-grid { display: grid; grid-template-columns: repeat(3, 52px); gap: 6px; }
+.ttt-cell {
+    width: 52px; height: 52px; border-radius: 10px; border: none; font-size: 28px; font-weight: 800; cursor: pointer;
+    background: rgba(255, 255, 255, 0.92); color: #1e293b; display: flex; align-items: center; justify-content: center; font-family: inherit;
+}
+.ttt-cell.x { color: #2563eb; }
+.ttt-cell.o { color: #dc2626; }
+.ttt-cell:disabled { cursor: default; }
+.ttt-cell:not(:disabled):hover { background: #fff; transform: scale(1.06); }
+.rps-choices, .rps-reveal { display: flex; gap: 10px; justify-content: center; }
+.rps-btn { width: 56px; height: 56px; border-radius: 14px; border: none; background: rgba(255, 255, 255, 0.92); font-size: 30px; cursor: pointer; }
+.rps-btn:hover { transform: scale(1.08); background: #fff; }
+.rps-side { text-align: center; }
+.rps-icon { font-size: 44px; line-height: 1.1; }
+.rps-who { font-size: 12px; opacity: 0.9; }
+.game-rematch {
+    background: rgba(0, 0, 0, 0.25); color: #fff; border: none; border-radius: 14px; padding: 6px 14px; cursor: pointer;
+    font-size: 13px; font-family: inherit;
+}
+.message.received .game-rematch { background: var(--primary); }
+
+/* Cumpleaños */
+#birthday-banner { display: none; flex-direction: column; gap: 6px; padding: 8px 12px; background: var(--bg-panel); border-bottom: 1px solid var(--border-color); }
+.bday-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: 12px;
+    background: var(--bg-color); font-size: 14px; border: 1px solid var(--border-color);
+}
+.bday-row.today { background: linear-gradient(90deg, #fef3c7, #fde68a); color: #78350f; border-color: #fcd34d; font-weight: 600; }
+.bday-text { min-width: 0; overflow-wrap: anywhere; }
+.bday-btn { background: #f59e0b; color: #fff; border: none; border-radius: 14px; padding: 6px 12px; font-weight: 700; cursor: pointer; flex-shrink: 0; font-family: inherit; }
+.birthday-row { display: flex; gap: 8px; margin-bottom: 4px; }
+.birthday-row select { flex: 1; padding: 10px; border-radius: 10px; border: 1px solid var(--border-color); background: var(--bg-panel); color: var(--text-primary); }
+.snow-toggle { display: flex; align-items: center; gap: 8px; font-size: 14px; cursor: pointer; padding: 4px 0; }
+#birthday-overlay {
+    display: none; position: fixed; inset: 0; z-index: 99996; align-items: center; justify-content: center; padding: 20px;
+    background: rgba(15, 23, 42, 0.75);
+}
+.bday-card { background: var(--bg-panel); color: var(--text-primary); border-radius: 22px; padding: 30px 26px; max-width: 380px; width: 100%; text-align: center; display: flex; flex-direction: column; gap: 12px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5); animation: stickerIn 0.5s cubic-bezier(.34, 1.56, .64, 1); }
+.bday-cake { font-size: 72px; line-height: 1; }
+.bday-title { font-size: 24px; overflow-wrap: anywhere; }
+
+/* Navidad */
+#season-note { font-size: 12px; font-weight: 600; color: #c0392b; margin-bottom: 2px; }
+html[data-season="xmas"] .sidebar-header,
+html[data-season="xmas"] .chat-header {
+    box-shadow: 0 5px 0 0 transparent, 0 8px 14px rgba(192, 57, 43, 0.12);
+    border-image: none;
+    background-image: repeating-linear-gradient(135deg, #c0392b 0 10px, #ffffff 10px 20px);
+    background-size: 100% 4px; background-repeat: no-repeat; background-position: 0 100%;
+}
+html[data-bubble="xmas"] { --msg-out: #c0392b; }
+html[data-chatbg="xmas"] .chat-messages { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Ctext x='14' y='46' font-size='30' opacity='.22'%3E%F0%9F%8E%84%3C/text%3E%3Ctext x='78' y='110' font-size='28' opacity='.22'%3E%E2%9D%84%EF%B8%8F%3C/text%3E%3C/svg%3E"); background-size: 140px 140px; background-color: var(--bg-color); }
+#snow-layer { position: fixed; inset: 0; pointer-events: none; overflow: hidden; z-index: 5; }
+.snowflake { position: absolute; top: -20px; color: #fff; text-shadow: 0 0 4px rgba(120, 170, 220, 0.9); animation: snowFall linear infinite; }
+@keyframes snowFall {
+    0% { transform: translate3d(0, -20px, 0); }
+    50% { transform: translate3d(var(--sway), 50vh, 0); }
+    100% { transform: translate3d(calc(var(--sway) * -1), 105vh, 0); }
+}
+@media (prefers-reduced-motion: reduce) { #snow-layer { display: none; } }
+
+@media (max-width: 768px) {
+    .plus-menu { left: 8px; min-width: 200px; }
+    .ttt-grid { grid-template-columns: repeat(3, 48px); }
+    .ttt-cell { width: 48px; height: 48px; }
+}
