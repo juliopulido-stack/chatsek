@@ -64,7 +64,7 @@
             } catch (e) { }
         })();
     </script>
-    <link rel="stylesheet" href="style.css?v=3.4.22">
+    <link rel="stylesheet" href="style.css?v=3.4.23">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet">
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ccircle cx='50' cy='50' r='48' fill='%2322c55e' stroke='%2386efac' stroke-width='4'/%3E%3Ccircle cx='50' cy='50' r='38' fill='%2316a34a'/%3E%3Cellipse cx='50' cy='47' rx='20' ry='16' fill='white'/%3E%3Cpolygon points='35,58 42,52 48,62' fill='white'/%3E%3C/svg%3E">
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ccircle cx='50' cy='50' r='48' fill='%2322c55e' stroke='%2386efac' stroke-width='4'/%3E%3Ccircle cx='50' cy='50' r='38' fill='%2316a34a'/%3E%3Cellipse cx='50' cy='47' rx='20' ry='16' fill='white'/%3E%3Cpolygon points='35,58 42,52 48,62' fill='white'/%3E%3C/svg%3E">
@@ -78,7 +78,7 @@
 
     <!-- Login Screen -->
     <div id="login-screen" class="screen active">
-        <div class="app-version-top" style="z-index: 1000;">Version 3.4.22</div>
+        <div class="app-version-top" style="z-index: 1000;">Version 3.4.23</div>
         <div class="login-container">
             <div class="logo-container">
                 <svg width="110" height="110" viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg" style="filter:drop-shadow(0 6px 18px rgba(34,197,94,0.45));margin-bottom:4px">
@@ -180,10 +180,6 @@
                         <i class="fas fa-address-book" id="btn-directory" style="display: none;"
                             title="Agenda / Directorio"></i>
                         <i class="fas fa-th" id="btn-dialpad" style="display: none;" title="Abrir Marcador"></i>
-                        <span class="icon-badge-wrap">
-                            <i class="fas fa-user-plus" id="btn-add-contact" title="Añadir contacto por email"></i>
-                            <span id="invite-badge" class="header-notif-badge" style="display: none;">0</span>
-                        </span>
                         <i class="fas fa-users" id="btn-new-group" title="Crear Nuevo Grupo"></i>
                         <i class="fas fa-moon theme-toggle-btn" id="btn-theme-toggle" title="Cambiar modo claro/oscuro"></i>
                         <i class="fas fa-bell sound-btn" id="btn-sound-settings" title="Sonido de notificación"></i>
@@ -254,17 +250,16 @@
                 <div class="search-bar">
                     <div class="search-input">
                         <i class="fas fa-search"></i>
-                        <input type="text" id="contact-search-input" placeholder="Busca en tus chats y contactos">
+                        <input type="text" id="contact-search-input" placeholder="Busca un chat o inicia uno nuevo">
                     </div>
                 </div>
 
-                <div id="invitations-banner" style="display: none;"></div>
                 <div id="contact-list" class="contact-list">
                     <!-- Contacts will be loaded here dynamically by JS -->
                 </div>
                 <div class="sidebar-footer">
                     <div id="season-note"></div>
-                    <div class="app-version-sidebar">Version 3.4.22</div>
+                    <div class="app-version-sidebar">Version 3.4.23</div>
                 </div>
             </div>
 
@@ -285,39 +280,6 @@
                     </div>
                     <div id="directory-list" class="directory-list">
                         <!-- Users will be loaded here -->
-                    </div>
-                </div>
-            </div>
-        </div>
-
-        <!-- Invite / Contacts Modal -->
-        <div id="invite-modal" class="modal">
-            <div class="modal-content" style="max-width:460px; height:auto; max-height:92vh;">
-                <div class="modal-header">
-                    <h2>Contactos e invitaciones</h2>
-                    <i class="fas fa-times" id="close-invite-modal"></i>
-                </div>
-                <div class="modal-body">
-                    <p class="invite-help">Introduce el correo electrónico de la persona a la que quieres añadir. Nadie podrá ver el correo de otro usuario, y podréis chatear en cuanto acepte tu invitación.</p>
-                    <form id="invite-form" class="invite-form">
-                        <input type="email" id="invite-email-input" placeholder="Email de la persona..." required autocomplete="off">
-                        <button type="submit" class="btn-login" id="btn-send-invite">Enviar invitación</button>
-                    </form>
-                    <div id="invite-status" class="invite-status"></div>
-
-                    <div id="invite-incoming-section" class="invite-section" style="display: none;">
-                        <h3>Invitaciones recibidas</h3>
-                        <div id="invite-incoming-list" class="invite-list"></div>
-                    </div>
-
-                    <div id="invite-outgoing-section" class="invite-section" style="display: none;">
-                        <h3>Invitaciones enviadas</h3>
-                        <div id="invite-outgoing-list" class="invite-list"></div>
-                    </div>
-
-                    <div id="invite-contacts-section" class="invite-section" style="display: none;">
-                        <h3>Tus contactos</h3>
-                        <div id="invite-contacts-list" class="invite-list"></div>
                     </div>
                 </div>
             </div>
@@ -644,7 +606,7 @@
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-check-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-functions-compat.js"></script>
 
-    <script src="app.js?v=3.4.22"></script>
+    <script src="app.js?v=3.4.23"></script>
 </body>
 
 </html>
