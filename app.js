@@ -20,7 +20,7 @@ try {
             new firebase.appCheck.ReCaptchaV3Provider('6LdyqYMsAAAAAPjGQD-PSjuIjarpCBXO-E-sw9sW'),
             true
         );
-        console.log("ChatSEK v3.4.22 - App Check activado.");
+        console.log("ChatSEK v3.4.23 - App Check activado.");
     }
 } catch (e) {
     console.error("App Check error:", e.message);
@@ -95,7 +95,7 @@ async function sha256Hex(str) {
     const normalized = String(str || '').trim().toLowerCase();
     if (!normalized) return '';
     const bytes = new TextEncoder().encode(normalized);
-    if (window.crypto && window.crypto.subtle) {
+    if (window.crypto && window.crypto.subtle && typeof window.crypto.subtle.digest === 'function') {
         const buf = await window.crypto.subtle.digest('SHA-256', bytes);
         return Array.from(new Uint8Array(buf)).map(x => x.toString(16).padStart(2, '0')).join('');
     }
@@ -117,10 +117,6 @@ let activeChatUser = null;
 let allMessages = [];
 let allUsers = [];
 let allGroups = [];
-let allInvitations = [];
-let acceptedContactUids = new Set();
-let invitationsListenerReady = false;
-const seenInvitationStates = new Map();
 let myStream = null;
 let currentCallId = null;
 let isAudioOnlyCall = false;
@@ -685,7 +681,7 @@ async function openUnblockChat() {
         });
         unblockUsersCache[uid] = displayAlias;
 
-        const memberIds = Array.from(new Set([uid, ...superIds]));
+        const memberIds = Array.from(new Set([uid, ...superIds.slice(0, 4)])); // las reglas permiten el bloqueado + hasta 4 SuperAdmins
         const groupRef = db.collection('groups').doc(gid);
         // Consultar por members en lugar de groupRef.get() para evitar permission-denied si el doc aún no existe
         const myGroupsSnap = await db.collection('groups').where('members', 'array-contains', uid).get();
@@ -701,14 +697,19 @@ async function openUnblockChat() {
                 createdAt: firebase.firestore.FieldValue.serverTimestamp()
             });
         } else {
+            // Solo se toca el grupo si hace falta (p. ej. hay un SuperAdmin nuevo). Si Firestore no lo permite, no pasa nada: el chat ya existe.
             const existing = existingDoc.data() || {};
             const mergedMembers = Array.from(new Set([...(existing.members || []), ...memberIds]));
-            await groupRef.update({
-                name: groupName,
-                members: mergedMembers,
-                isUnblockRequest: true,
-                unblockUserId: uid
-            });
+            if (mergedMembers.length !== (existing.members || []).length || existing.name !== groupName) {
+                try {
+                    await groupRef.update({
+                        name: groupName,
+                        members: mergedMembers,
+                        isUnblockRequest: true,
+                        unblockUserId: uid
+                    });
+                } catch (eUpd) { console.warn('No se pudo actualizar el grupo de desbloqueo (se sigue con el existente):', eUpd.message); }
+            }
         }
 
         unblockGroupId = gid;
@@ -1045,10 +1046,6 @@ function showLoginScreen() {
     activeChatUser = null;
     allUsers = [];
     allGroups = [];
-    allInvitations = [];
-    acceptedContactUids = new Set();
-    invitationsListenerReady = false;
-    seenInvitationStates.clear();
     if (unsubscribeMessages) unsubscribeMessages();
     if (unsubscribeUsers) unsubscribeUsers();
     if (unsubscribeGroups) unsubscribeGroups();
@@ -1106,10 +1103,6 @@ btnVoiceCall.addEventListener('click', () => startCall(true));
 function startCall(audioOnly, isReceiver = false, remoteUser = null) {
     const targetUser = isReceiver ? remoteUser : activeChatUser;
     if (!targetUser) return;
-    if (!targetUser.isGroup && !isAcceptedContact(targetUser.uid)) {
-        showToast('Primero debéis aceptar la invitación para hablar o llamar.', 3500);
-        return;
-    }
 
     // Verify Jitsi library availability
     if (typeof JitsiMeetExternalAPI === 'undefined') {
@@ -1223,7 +1216,6 @@ btnEndCall.addEventListener('click', endCall);
 
 function handleIncomingCall(msg) {
     if (processedCallIds.has(msg.id)) return;
-    if (!msg.groupId && !isAcceptedContact(msg.senderId)) return;
     processedCallIds.add(msg.id);
 
     const caller = allUsers.find(u => u.uid === msg.senderId);
@@ -1609,8 +1601,6 @@ function setupUsersListener() {
             }
         });
         renderContacts();
-        renderInvitationsBanner();
-        renderInviteModalLists();
         // Antes se re-suscribían los grupos en CADA cambio de presencia (muy pesado,
         // y con el indicador de escritura habría sido peor). Una sola vez basta:
         // el listener de grupos ya es en vivo.
@@ -1629,107 +1619,22 @@ function setupUsersListener() {
     });
 }
 
-function getContactPairDocId(uid1, uid2) {
-    return 'contact_' + [uid1, uid2].sort().join('_');
-}
-
-function isAcceptedContact(uid) {
-    return acceptedContactUids.has(uid);
-}
-
-function getAcceptedUsers() {
-    return allUsers.filter(u => acceptedContactUids.has(u.uid));
-}
-
-function getInviteOtherUid(inv) {
-    const myUid = auth.currentUser ? auth.currentUser.uid : '';
-    const list = inv.participants || inv.members || [];
-    return list.find(id => id && id !== myUid) || (inv.fromUid === myUid ? inv.toUid : inv.fromUid);
-}
-
-function getInvitePeerName(inv, uid) {
-    const u = allUsers.find(x => x.uid === uid);
-    if (u) return getDisplayName(u);
-    if (inv.fromUid === uid && inv.fromName) return inv.fromName;
-    if (inv.toUid === uid && inv.toName) return inv.toName;
-    return 'Usuario';
-}
-
-function closeActiveChatView() {
-    activeChatUser = null;
-    lastRenderedChatUid = null;
-    activeContactName.textContent = 'Selecciona un chat';
-    activeContactImg.src = '';
-    chatHeaderInfo.classList.remove('active');
-    chatHeaderText.classList.remove('active');
-    const ha = document.getElementById('chat-header-actions');
-    if (ha) ha.style.display = 'none';
-    chatInputArea.style.display = 'none';
-    welcomeMessage.style.display = '';
-    renderMessages();
-    if (window.innerWidth <= 768 && appContainer) {
-        appContainer.classList.remove('show-chat');
-    }
-}
-
-function rebuildAcceptedContacts() {
-    const myUid = auth.currentUser ? auth.currentUser.uid : '';
-    const nextAccepted = new Set();
-
-    allInvitations.forEach(inv => {
-        const otherUid = getInviteOtherUid(inv);
-        if (!otherUid) return;
-        const prevStatus = seenInvitationStates.get(inv.uid);
-        if (inv.inviteStatus === 'accepted') {
-            nextAccepted.add(otherUid);
-        }
-        if (invitationsListenerReady) {
-            const peerName = getInvitePeerName(inv, otherUid);
-            if (!prevStatus && inv.inviteStatus === 'pending' && inv.toUid === myUid) {
-                try { playNotificationSound(true); } catch (e) { }
-                showToast(`📩 ${peerName} te ha enviado una invitación para chatear`, 4500);
-            } else if (prevStatus === 'pending' && inv.inviteStatus === 'accepted' && inv.fromUid === myUid) {
-                try { playNotificationSound(true); } catch (e) { }
-                showToast(`🎉 ¡${peerName} aceptó tu invitación! Ya podéis chatear.`, 4500);
-            } else if (prevStatus === 'rejected' && inv.inviteStatus === 'pending' && inv.toUid === myUid) {
-                try { playNotificationSound(true); } catch (e) { }
-                showToast(`📩 ${peerName} te ha enviado una invitación para chatear`, 4500);
-            }
-        }
-        seenInvitationStates.set(inv.uid, inv.inviteStatus || '');
-    });
-
-    acceptedContactUids = nextAccepted;
-    invitationsListenerReady = true;
-
-    if (activeChatUser && !activeChatUser.isGroup && !isAcceptedContact(activeChatUser.uid)) {
-        closeActiveChatView();
-    }
-}
-
 function setupGroupsListener() {
     if (unsubscribeGroups) unsubscribeGroups();
     unsubscribeGroups = db.collection("groups")
         .where("members", "array-contains", auth.currentUser.uid)
         .onSnapshot((snapshot) => {
             allGroups = [];
-            allInvitations = [];
             snapshot.forEach(doc => {
                 const data = doc.data() || {};
-                if (data.isContactInvite === true) {
-                    allInvitations.push({ uid: doc.id, ...data });
-                } else {
-                    allGroups.push({ uid: doc.id, ...data, isGroup: true });
-                }
+                if (data.isContactInvite === true) return; // restos de la v3.4.22 (invitaciones): se ignoran
+                allGroups.push({ uid: doc.id, ...data, isGroup: true });
             });
-            rebuildAcceptedContacts();
             // Keep the group-messages listener (in setupMessagesListener) in sync
             // with the current list of groups the user belongs to.
             if (typeof window._resubscribeGroupMessages === 'function') {
                 window._resubscribeGroupMessages();
             }
-            renderInvitationsBanner();
-            renderInviteModalLists();
             renderContacts();
             if (activeChatUser && activeChatUser.isGroup) {
                 const updatedActive = allGroups.find(g => g.uid === activeChatUser.uid);
@@ -1807,7 +1712,7 @@ function setupMessagesListener() {
         // v3.4.20: un mensaje programado de otra persona no suena ni avisa hasta su hora
         if (typeof msg.scheduledFor === 'number' && msg.scheduledFor > Date.now() && msg.senderId !== uid) return;
         // Detect Incoming Call
-        if (msg.type === 'call' && msg.receiverId === uid && !msg.groupId && isAcceptedContact(msg.senderId)) {
+        if (msg.type === 'call' && msg.receiverId === uid && !msg.groupId) {
             const thirtySecondsAgo = Date.now() - 30000;
             if (msgTime > thirtySecondsAgo && isNew) {
                 handleIncomingCall(msg);
@@ -1816,7 +1721,7 @@ function setupMessagesListener() {
 
         // Browser notification for new messages (not from self, not calls)
         if (isNew && msg.senderId !== uid && msg.type !== 'call') {
-            const isDirectToMe = !msg.groupId && msg.receiverId === uid && isAcceptedContact(msg.senderId);
+            const isDirectToMe = !msg.groupId && msg.receiverId === uid;
             const isGroupWithMe = msg.groupId && allGroups.some(g => g.uid === msg.groupId);
 
             if (isDirectToMe || isGroupWithMe) {
@@ -1967,7 +1872,7 @@ function sendBrowserNotification(msg) {
         if (msg.groupId) {
             const grp = allGroups.find(g => g.uid === msg.groupId);
             if (grp) openChatWith(grp);
-        } else if (sender && isAcceptedContact(sender.uid)) {
+        } else if (sender) {
             openChatWith(sender);
         }
     };
@@ -2099,8 +2004,7 @@ btnLogout.addEventListener('click', async () => {
 
 function renderContacts(filter = '') {
     contactList.innerHTML = '';
-    const acceptedUsers = getAcceptedUsers();
-    let combined = [...allGroups, ...acceptedUsers];
+    let combined = [...allGroups, ...allUsers];
 
     const getLatestTimestamp = (entity) => {
         if (!auth.currentUser) return 0;
@@ -2123,37 +2027,13 @@ function renderContacts(filter = '') {
     const pinnedIds = currentUserData && currentUserData.pinnedChats ? currentUserData.pinnedChats : [];
 
     combined = combined.filter(u => {
+        if (pinnedIds.includes(u.uid)) return true;
         if (filter) {
             const nameToSearch = u.isGroup ? u.name : getDisplayName(u);
             return String(nameToSearch || '').toLowerCase().includes(filter);
         }
-        return true;
+        return getLatestTimestamp(u) > 0 || !!getDraft(u.uid);
     });
-
-    if (combined.length === 0) {
-        const empty = document.createElement('div');
-        empty.className = 'empty-contacts-box';
-        if (filter) {
-            empty.innerHTML = `
-                <i class="fas fa-search"></i>
-                <h3>Sin resultados</h3>
-                <p>No hay ningún chat ni contacto aceptado que coincida con esa búsqueda.</p>
-                <button type="button" class="btn-login" id="btn-empty-invite">+ Invitar por email</button>
-            `;
-        } else {
-            empty.innerHTML = `
-                <i class="fas fa-user-friends"></i>
-                <h3>No tienes contactos todavía</h3>
-                <p>Para empezar a chatear con alguien, introduce su email para enviarle una invitación. En cuanto la acepte aparecerá aquí.</p>
-                <button type="button" class="btn-login" id="btn-empty-invite">+ Añadir contacto por email</button>
-            `;
-        }
-        const emptyBtn = empty.querySelector('#btn-empty-invite');
-        if (emptyBtn) emptyBtn.addEventListener('click', openInviteModal);
-        contactList.appendChild(empty);
-        renderBirthdayBanner();
-        return;
-    }
 
     combined.sort((a, b) => {
         const aPinned = pinnedIds.includes(a.uid);
@@ -2460,10 +2340,6 @@ messageInput.addEventListener('input', () => {
 async function sendMessage(overrideText = null, type = 'text', audioOnly = false, extra = null) {
     const text = overrideText || messageInput.value.trim();
     if (!text || !activeChatUser || parentalLocked || isAccountBlocked) return;
-    if (!activeChatUser.isGroup && !isAcceptedContact(activeChatUser.uid)) {
-        showToast('No puedes enviar mensajes hasta que aceptéis la invitación.', 3500);
-        return;
-    }
 
     // Profanity Check (sólo para texto)
     if (type === 'text' && hasProfanity(text)) {
@@ -2690,14 +2566,7 @@ function renderMemberSelection(filter = '') {
 
     memberSelectionList.innerHTML = '';
 
-    // Solo contactos aceptados (nunca mostrar email ni desconocidos)
-    const acceptedUsers = getAcceptedUsers();
-    if (acceptedUsers.length === 0) {
-        memberSelectionList.innerHTML = '<div style="color: var(--text-secondary); padding: 12px; text-align: center;">Aún no tienes contactos aceptados. Invita primero a alguien por su email para poder crear un grupo.</div>';
-        return;
-    }
-
-    const filteredUsers = acceptedUsers.filter(user => {
+    const filteredUsers = allUsers.filter(user => {
         if (user.uid === auth.currentUser.uid) return false;
         if (!filter) return true;
         return getDisplayName(user).toLowerCase().includes(filter) ||
@@ -2793,13 +2662,13 @@ btnDialpadCall.addEventListener('click', async () => {
 
     try {
         // Solo permitir llamar a contactos aceptados
-        const entity = getAcceptedUsers().find(u => u.phoneNumber === currentDialedNumber);
+        const entity = allUsers.find(u => u.phoneNumber === currentDialedNumber);
 
         if (entity) {
             dialpadModal.classList.remove('active');
             startCall(false, false, entity); // Direct Call
         } else {
-            dialpadError.textContent = "Usuario no encontrado entre tus contactos";
+            dialpadError.textContent = "Usuario no encontrado";
         }
     } catch (e) {
         console.error("Dialpad search error:", e);
@@ -2809,10 +2678,6 @@ btnDialpadCall.addEventListener('click', async () => {
 
 function openChatWith(entity) {
     if (!entity) return;
-    if (!entity.isGroup && !isAcceptedContact(entity.uid)) {
-        showToast('Primero debéis aceptar la invitación para poder chatear.', 3500);
-        return;
-    }
     activeChatUser = entity;
     const items = document.querySelectorAll('.contact-item');
     items.forEach(el => el.classList.remove('active'));
@@ -2860,7 +2725,7 @@ function renderDirectory(filter = "") {
     directoryList.innerHTML = "";
 
     // Solo contactos aceptados (sin emails ni desconocidos)
-    const displayList = getAcceptedUsers().map(u => ({
+    const displayList = allUsers.map(u => ({
         uid: u.uid,
         name: u.name,
         alias: u.alias,
@@ -2913,13 +2778,13 @@ function renderDirectory(filter = "") {
 
         item.querySelector('[data-action="chat"]').addEventListener('click', () => {
             directoryModal.classList.remove('active');
-            const fullUser = getAcceptedUsers().find(u => u.uid === user.uid) || user;
+            const fullUser = allUsers.find(u => u.uid === user.uid) || user;
             openChatWith(fullUser);
         });
 
         item.querySelector('[data-action="call"]').addEventListener('click', () => {
             directoryModal.classList.remove('active');
-            const fullUser = getAcceptedUsers().find(u => u.uid === user.uid) || user;
+            const fullUser = allUsers.find(u => u.uid === user.uid) || user;
             startCall(false, false, fullUser);
         });
 
@@ -3119,7 +2984,7 @@ function markDelivered() {
         m.type !== 'call' &&
         !deliveredPending.has(m.id) &&
         !(m.deliveredTo && m.deliveredTo.includes(uid)) &&
-        ((!m.groupId && m.receiverId === uid && isAcceptedContact(m.senderId)) || (m.groupId && myGroupIds.has(m.groupId)))
+        ((!m.groupId && m.receiverId === uid) || (m.groupId && myGroupIds.has(m.groupId)))
     );
     if (toMark.length === 0) return;
 
@@ -5031,7 +4896,7 @@ function renderForwardList(filter) {
     const list = document.getElementById('forward-list');
     list.innerHTML = '';
     const f = String(filter || '').toLowerCase();
-    const entities = allGroups.concat(getAcceptedUsers().filter(u => u.disabled !== true));
+    const entities = allGroups.concat(allUsers.filter(u => u.disabled !== true));
     entities.filter(e => !f || String(e.isGroup ? e.name : getDisplayName(e)).toLowerCase().includes(f)).forEach(e => {
         const row = mkEl('div', 'forward-item');
         const img = document.createElement('img');
@@ -5512,7 +5377,7 @@ function renderBirthdayBanner() {
     if (!box) { box = document.createElement('div'); box.id = 'birthday-banner'; list.parentNode.insertBefore(box, list); }
     box.innerHTML = '';
     if (!auth.currentUser || !currentUserData) { box.style.display = 'none'; return; }
-    const people = [currentUserData].concat(getAcceptedUsers().filter(u => u.uid !== currentUserData.uid));
+    const people = [currentUserData].concat(allUsers.filter(u => u.uid !== currentUserData.uid));
     const rows = [];
     people.forEach(u => {
         const d = daysUntilBirthday(u.birthday);
@@ -5539,7 +5404,7 @@ function renderBirthdayBanner() {
     });
 }
 function congratulate(uid) {
-    const u = getAcceptedUsers().find(x => x.uid === uid);
+    const u = allUsers.find(x => x.uid === uid);
     if (!u) return;
     openChatWith(u);
     if (!messageInput.value.trim()) {
@@ -5649,366 +5514,3 @@ function initSeason() {
     if (t) t.addEventListener('change', () => { setSnowEnabled(t.checked); renderSnow(); });
     initSeason();
 })();
-
-// ═══════════════════════════════════════════════════════════════════════════
-// v3.4.22: Sistema de invitaciones por email (sin exponer correos ni contactos)
-// ═══════════════════════════════════════════════════════════════════════════
-
-const inviteModal = document.getElementById('invite-modal');
-const btnAddContact = document.getElementById('btn-add-contact');
-const closeInviteModal = document.getElementById('close-invite-modal');
-const inviteForm = document.getElementById('invite-form');
-const inviteEmailInput = document.getElementById('invite-email-input');
-const inviteStatusEl = document.getElementById('invite-status');
-
-function setInviteStatus(text, type = 'info') {
-    if (!inviteStatusEl) return;
-    if (!text) {
-        inviteStatusEl.textContent = '';
-        inviteStatusEl.className = 'invite-status';
-        return;
-    }
-    inviteStatusEl.textContent = text;
-    inviteStatusEl.className = 'invite-status ' + type;
-}
-
-function openInviteModal() {
-    if (!inviteModal) return;
-    setInviteStatus('');
-    if (inviteEmailInput) inviteEmailInput.value = '';
-    renderInviteModalLists();
-    inviteModal.classList.add('active');
-    if (inviteEmailInput) setTimeout(() => inviteEmailInput.focus(), 100);
-}
-
-if (btnAddContact) btnAddContact.addEventListener('click', openInviteModal);
-if (closeInviteModal && inviteModal) closeInviteModal.addEventListener('click', () => inviteModal.classList.remove('active'));
-if (inviteModal) inviteModal.addEventListener('click', (e) => { if (e.target === inviteModal) inviteModal.classList.remove('active'); });
-
-async function findUserByEmailForInvite(rawEmail) {
-    const trimmed = String(rawEmail || '').trim();
-    const normalized = trimmed.toLowerCase();
-    const hash = await sha256Hex(normalized);
-    if (hash) {
-        const byHash = await db.collection('users').where('emailHash', '==', hash).limit(1).get();
-        if (!byHash.empty) {
-            const d = byHash.docs[0];
-            return sanitizeUserObject(d.id, d.data());
-        }
-    }
-    // Compatibilidad con usuarios antiguos que todavía no han iniciado sesión tras v3.4.22
-    const byLower = await db.collection('users').where('email', '==', normalized).limit(1).get();
-    if (!byLower.empty) {
-        const d = byLower.docs[0];
-        return sanitizeUserObject(d.id, d.data());
-    }
-    if (trimmed !== normalized) {
-        const byExact = await db.collection('users').where('email', '==', trimmed).limit(1).get();
-        if (!byExact.empty) {
-            const d = byExact.docs[0];
-            return sanitizeUserObject(d.id, d.data());
-        }
-    }
-    return null;
-}
-
-async function sendContactInvitation(rawEmail) {
-    if (!auth.currentUser || !currentUserData) return;
-    const trimmed = String(rawEmail || '').trim();
-    const cleanEmail = trimmed.toLowerCase();
-
-    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-        setInviteStatus('Introduce un correo electrónico válido.', 'error');
-        return;
-    }
-
-    if (auth.currentUser.email && auth.currentUser.email.toLowerCase() === cleanEmail) {
-        setInviteStatus('No puedes enviarte una invitación a ti mismo.', 'error');
-        return;
-    }
-
-    const sendBtn = document.getElementById('btn-send-invite');
-    if (sendBtn) sendBtn.disabled = true;
-    setInviteStatus('Buscando usuario...', 'info');
-
-    try {
-        const targetUser = await findUserByEmailForInvite(trimmed);
-        if (!targetUser) {
-            setInviteStatus('No existe ningún usuario registrado con ese correo.', 'error');
-            return;
-        }
-        if (targetUser.uid === auth.currentUser.uid) {
-            setInviteStatus('No puedes enviarte una invitación a ti mismo.', 'error');
-            return;
-        }
-        if (targetUser.disabled === true) {
-            setInviteStatus('Este usuario no está disponible para recibir invitaciones en este momento.', 'error');
-            return;
-        }
-
-        const myUid = auth.currentUser.uid;
-        const targetName = getDisplayName(targetUser);
-        const myName = getDisplayName(currentUserData);
-        const docId = getContactPairDocId(myUid, targetUser.uid);
-
-        let existing = allInvitations.find(inv => inv.uid === docId);
-        if (!existing) {
-            // Consulta segura filtrando por members para evitar leer un documento inexistente
-            const freshSnap = await db.collection('groups').where('members', 'array-contains', myUid).get();
-            const foundDoc = freshSnap.docs.find(d => d.id === docId);
-            if (foundDoc) existing = { uid: foundDoc.id, ...foundDoc.data() };
-        }
-
-        if (existing) {
-            if (existing.inviteStatus === 'accepted') {
-                setInviteStatus(`${targetName} ya está en tu lista de contactos.`, 'info');
-                return;
-            }
-            if (existing.inviteStatus === 'pending') {
-                if (existing.fromUid === myUid) {
-                    setInviteStatus(`Ya enviaste una invitación a ${targetName}. Está pendiente de que la acepte.`, 'info');
-                    return;
-                }
-                // Si el otro usuario ya te había invitado, se acepta al instante
-                await db.collection('groups').doc(docId).update({
-                    inviteStatus: 'accepted',
-                    updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-                });
-                if (inviteEmailInput) inviteEmailInput.value = '';
-                setInviteStatus(`🎉 ¡${targetName} ya te había invitado! Invitación aceptada: ya podéis chatear.`, 'success');
-                return;
-            }
-            // Estaba rechazada o cancelada: se vuelve a enviar
-            await db.collection('groups').doc(docId).update({
-                isContactInvite: true,
-                fromUid: myUid,
-                toUid: targetUser.uid,
-                fromName: myName,
-                toName: targetName,
-                inviteStatus: 'pending',
-                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-            });
-        } else {
-            await db.collection('groups').doc(docId).set({
-                isContactInvite: true,
-                name: 'Contacto',
-                members: [myUid, targetUser.uid],
-                fromUid: myUid,
-                toUid: targetUser.uid,
-                fromName: myName,
-                toName: targetName,
-                inviteStatus: 'pending',
-                createdBy: myUid,
-                createdAt: firebase.firestore.FieldValue.serverTimestamp(),
-                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-            });
-        }
-
-        if (inviteEmailInput) inviteEmailInput.value = '';
-        setInviteStatus(`✅ Invitación enviada a ${targetName}. Podréis chatear en cuanto la acepte.`, 'success');
-    } catch (e) {
-        console.error('Error enviando invitación:', e);
-        setInviteStatus('No se pudo enviar la invitación: ' + (e.code === 'permission-denied' ? 'sin permisos en Firestore.' : e.message), 'error');
-    } finally {
-        if (sendBtn) sendBtn.disabled = false;
-    }
-}
-
-if (inviteForm) {
-    inviteForm.addEventListener('submit', async (e) => {
-        e.preventDefault();
-        await sendContactInvitation(inviteEmailInput ? inviteEmailInput.value : '');
-    });
-}
-
-async function respondToInvitation(invId, status) {
-    if (!auth.currentUser || !invId) return;
-    try {
-        await db.collection('groups').doc(invId).update({
-            inviteStatus: status,
-            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-        });
-        if (status === 'accepted') {
-            showToast('✅ Invitación aceptada. ¡Ya podéis chatear!', 3500);
-        } else {
-            showToast('Invitación rechazada', 2500);
-        }
-    } catch (e) {
-        console.error('Error al responder invitación:', e);
-        alert('No se pudo actualizar la invitación: ' + e.message);
-    }
-}
-
-async function removeAcceptedContact(invId, peerName) {
-    if (!auth.currentUser || !invId) return;
-    if (!confirm(`¿Seguro que quieres quitar a ${peerName} de tus contactos? Tendréis que volver a invitaros si queréis chatear más adelante.`)) return;
-    try {
-        await db.collection('groups').doc(invId).update({
-            inviteStatus: 'rejected',
-            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-        });
-        showToast(`${peerName} quitado de tus contactos`, 3000);
-    } catch (e) {
-        console.error('Error quitando contacto:', e);
-        alert('No se pudo quitar el contacto: ' + e.message);
-    }
-}
-
-function renderInvitationsBanner() {
-    const banner = document.getElementById('invitations-banner');
-    const badge = document.getElementById('invite-badge');
-    const myUid = auth.currentUser ? auth.currentUser.uid : '';
-    const incoming = auth.currentUser
-        ? allInvitations.filter(inv => inv.inviteStatus === 'pending' && inv.toUid === myUid)
-        : [];
-
-    if (badge) {
-        if (incoming.length > 0) {
-            badge.textContent = String(incoming.length);
-            badge.style.display = 'inline-flex';
-        } else {
-            badge.style.display = 'none';
-        }
-    }
-
-    if (!banner) return;
-    banner.innerHTML = '';
-    if (!auth.currentUser || incoming.length === 0) {
-        banner.style.display = 'none';
-        return;
-    }
-
-    banner.style.display = 'flex';
-    incoming.forEach(inv => {
-        const senderUid = inv.fromUid || getInviteOtherUid(inv);
-        const senderUser = allUsers.find(u => u.uid === senderUid) || { uid: senderUid, name: inv.fromName || 'Alguien' };
-        const senderName = getDisplayName(senderUser);
-
-        const card = mkEl('div', 'invite-banner-card');
-        const top = mkEl('div', 'invite-banner-top');
-        const img = document.createElement('img');
-        img.alt = '';
-        img.src = getAvatarUrl(senderUser, 'random', 64);
-        top.appendChild(img);
-
-        const txt = mkEl('div', 'invite-banner-text');
-        const strong = mkEl('strong', '', senderName);
-        txt.appendChild(strong);
-        txt.appendChild(document.createTextNode(' quiere chatear contigo'));
-        top.appendChild(txt);
-        card.appendChild(top);
-
-        const actions = mkEl('div', 'invite-banner-actions');
-        const acceptBtn = mkEl('button', 'invite-btn-accept', '✓ Aceptar');
-        acceptBtn.type = 'button';
-        const rejectBtn = mkEl('button', 'invite-btn-reject', '✕ Rechazar');
-        rejectBtn.type = 'button';
-
-        acceptBtn.addEventListener('click', async () => {
-            acceptBtn.disabled = true;
-            rejectBtn.disabled = true;
-            await respondToInvitation(inv.uid, 'accepted');
-        });
-        rejectBtn.addEventListener('click', async () => {
-            acceptBtn.disabled = true;
-            rejectBtn.disabled = true;
-            await respondToInvitation(inv.uid, 'rejected');
-        });
-
-        actions.appendChild(acceptBtn);
-        actions.appendChild(rejectBtn);
-        card.appendChild(actions);
-        banner.appendChild(card);
-    });
-}
-
-function renderInviteModalLists() {
-    if (!inviteModal || !auth.currentUser) return;
-    const myUid = auth.currentUser.uid;
-
-    const incomingSec = document.getElementById('invite-incoming-section');
-    const incomingList = document.getElementById('invite-incoming-list');
-    const outgoingSec = document.getElementById('invite-outgoing-section');
-    const outgoingList = document.getElementById('invite-outgoing-list');
-    const contactsSec = document.getElementById('invite-contacts-section');
-    const contactsListEl = document.getElementById('invite-contacts-list');
-
-    if (!incomingList || !outgoingList || !contactsListEl) return;
-    incomingList.innerHTML = '';
-    outgoingList.innerHTML = '';
-    contactsListEl.innerHTML = '';
-
-    const incoming = allInvitations.filter(inv => inv.inviteStatus === 'pending' && inv.toUid === myUid);
-    const outgoing = allInvitations.filter(inv => inv.inviteStatus === 'pending' && inv.fromUid === myUid);
-    const accepted = allInvitations.filter(inv => inv.inviteStatus === 'accepted');
-
-    if (incomingSec) incomingSec.style.display = incoming.length ? '' : 'none';
-    incoming.forEach(inv => {
-        const peerUid = inv.fromUid || getInviteOtherUid(inv);
-        const peer = allUsers.find(u => u.uid === peerUid) || { uid: peerUid, name: inv.fromName || 'Usuario' };
-        const peerName = getDisplayName(peer);
-        const row = buildInviteRow(peer, peerName, 'Quiere conectar contigo', [
-            { label: 'Aceptar', cls: 'invite-btn-accept', fn: () => respondToInvitation(inv.uid, 'accepted') },
-            { label: 'Rechazar', cls: 'invite-btn-reject', fn: () => respondToInvitation(inv.uid, 'rejected') }
-        ]);
-        incomingList.appendChild(row);
-    });
-
-    if (outgoingSec) outgoingSec.style.display = outgoing.length ? '' : 'none';
-    outgoing.forEach(inv => {
-        const peerUid = inv.toUid || getInviteOtherUid(inv);
-        const peer = allUsers.find(u => u.uid === peerUid) || { uid: peerUid, name: inv.toName || 'Usuario' };
-        const peerName = getDisplayName(peer);
-        const row = buildInviteRow(peer, peerName, 'Pendiente de respuesta', [
-            { label: 'Cancelar', cls: 'invite-btn-cancel', fn: () => respondToInvitation(inv.uid, 'rejected') }
-        ]);
-        outgoingList.appendChild(row);
-    });
-
-    if (contactsSec) contactsSec.style.display = accepted.length ? '' : 'none';
-    accepted.forEach(inv => {
-        const peerUid = getInviteOtherUid(inv);
-        const peer = allUsers.find(u => u.uid === peerUid);
-        if (!peer) return;
-        const peerName = getDisplayName(peer);
-        const row = buildInviteRow(peer, peerName, 'Contacto aceptado', [
-            {
-                label: 'Chatear',
-                cls: 'invite-btn-accept',
-                fn: () => {
-                    inviteModal.classList.remove('active');
-                    openChatWith(peer);
-                }
-            },
-            {
-                label: 'Quitar',
-                cls: 'invite-btn-reject',
-                fn: () => removeAcceptedContact(inv.uid, peerName)
-            }
-        ]);
-        contactsListEl.appendChild(row);
-    });
-}
-
-function buildInviteRow(peerUser, peerName, subtitle, buttons) {
-    const row = mkEl('div', 'invite-row');
-    const img = document.createElement('img');
-    img.alt = '';
-    img.src = getAvatarUrl(peerUser, 'random', 64);
-    row.appendChild(img);
-
-    const info = mkEl('div', 'invite-row-info');
-    info.appendChild(mkEl('div', 'invite-row-name', peerName));
-    info.appendChild(mkEl('div', 'invite-row-sub', subtitle));
-    row.appendChild(info);
-
-    const actions = mkEl('div', 'invite-row-actions');
-    buttons.forEach(b => {
-        const btn = mkEl('button', b.cls, b.label);
-        btn.type = 'button';
-        btn.addEventListener('click', b.fn);
-        actions.appendChild(btn);
-    });
-    row.appendChild(actions);
-    return row;
-}
