@@ -20,7 +20,7 @@ try {
             new firebase.appCheck.ReCaptchaV3Provider('6LdyqYMsAAAAAPjGQD-PSjuIjarpCBXO-E-sw9sW'),
             true
         );
-        console.log("ChatSEK v3.4.23 - App Check activado.");
+        console.log("ChatSEK v3.4.24 - App Check activado.");
     }
 } catch (e) {
     console.error("App Check error:", e.message);
@@ -1102,7 +1102,7 @@ btnVoiceCall.addEventListener('click', () => startCall(true));
 
 function startCall(audioOnly, isReceiver = false, remoteUser = null) {
     const targetUser = isReceiver ? remoteUser : activeChatUser;
-    if (!targetUser) return;
+    if (!targetUser || targetUser.isSelfNotes) return;
 
     // Verify Jitsi library availability
     if (typeof JitsiMeetExternalAPI === 'undefined') {
@@ -1649,6 +1649,11 @@ function setupGroupsListener() {
 
 function updateHeaderStatus() {
     if (!activeChatUser) return;
+    if (activeChatUser.isSelfNotes) {
+        chatStatus.classList.remove('online');
+        chatStatus.textContent = 'Solo tú ves esto';
+        return;
+    }
 
     // Feature 1: indicador de escritura
     const typingText = getTypingText(activeChatUser);
@@ -1829,7 +1834,10 @@ function setupMessagesListener() {
         const nowMs = Date.now();
         const due = pendingScheduled.filter(m => m.scheduledFor <= nowMs);
         if (!due.length) return;
-        due.forEach(m => { if (m.senderId !== uid) handleNewMessage(m, m.scheduledFor, m.scheduledFor > listenerStartTime); });
+        due.forEach(m => {
+            if (m.senderId !== uid) handleNewMessage(m, m.scheduledFor, m.scheduledFor > listenerStartTime);
+            else if (!m.groupId && m.receiverId === uid) notifySelfReminder(m); // recordatorio en "Notas para mí"
+        });
         mergeAndRender();
     }, 5000);
 
@@ -2043,16 +2051,21 @@ function renderContacts(filter = '') {
         return getLatestTimestamp(b) - getLatestTimestamp(a);
     });
 
+    // v3.4.24: "Notas para mí" siempre arriba (chat contigo mismo)
+    const notesE = selfNotesEntity();
+    const fl = String(filter || '').toLowerCase();
+    if (notesE && (!fl || 'notas para mí'.includes(fl) || 'notas para mi'.includes(fl))) combined.unshift(notesE);
+
     combined.forEach(entity => {
         const isGroup = entity.isGroup;
-        const isPinned = pinnedIds.includes(entity.uid);
+        const isPinned = !entity.isSelfNotes && pinnedIds.includes(entity.uid);
 
         const chatNotes = allMessages.filter(m =>
             isGroup ? (m.groupId === entity.uid) :
                 ((m.senderId === auth.currentUser.uid && m.receiverId === entity.uid) ||
                     (m.senderId === entity.uid && m.receiverId === auth.currentUser.uid))
         );
-        let lastText = isGroup ? "Grupo creado" : "Haz clic para chatear", lastTime = "";
+        let lastText = isGroup ? "Grupo creado" : (entity.isSelfNotes ? "Apunta aquí lo que quieras" : "Haz clic para chatear"), lastTime = "";
         if (chatNotes.length > 0) {
             const last = chatNotes[chatNotes.length - 1];
             lastTime = last.time;
@@ -2076,11 +2089,11 @@ function renderContacts(filter = '') {
         item.className = 'contact-item' + (isPinned ? ' pinned' : '');
         if (activeChatUser && activeChatUser.uid === entity.uid) item.classList.add('active');
 
-        const avatar = isGroup ?
+        const avatar = entity.isSelfNotes ? NOTES_AVATAR : isGroup ?
             `https://ui-avatars.com/api/?name=${encodeURIComponent(entity.name)}&background=6366f1&color=fff` :
             getAvatarUrl(entity, 'random', 100);
 
-        const indicator = (!isGroup && isUserOnline(entity)) ? '<div class="online-indicator"></div>' : '';
+        const indicator = (!isGroup && !entity.isSelfNotes && isUserOnline(entity)) ? '<div class="online-indicator"></div>' : '';
         const roleClass = `role-${entity.role}`;
         const entityDisplayName = escapeHtml(isGroup ? entity.name : getDisplayName(entity));
         const safeRole = escapeHtml(entity.role || '');
@@ -2091,7 +2104,9 @@ function renderContacts(filter = '') {
 
         let contactStatusHtml = '';
         if (!isGroup) {
-            if (isUserOnline(entity)) {
+            if (entity.isSelfNotes) {
+                contactStatusHtml = `<span class="contact-status offline-text">Solo tú lo ves</span>`;
+            } else if (isUserOnline(entity)) {
                 contactStatusHtml = `<span class="contact-status online-text">en línea</span>`;
             } else if (entity.lastSeen) {
                 const d = entity.lastSeen.toDate ? entity.lastSeen.toDate() : new Date(entity.lastSeen);
@@ -2118,10 +2133,10 @@ function renderContacts(filter = '') {
             <img src="${avatar}">
             <div class="contact-info">
                 <div class="contact-name-time">
-                    <span class="contact-name">${entityDisplayName}${(!isGroup && isBirthdayToday(entity)) ? ' 🎂' : ''} ${badge}</span>
+                    <span class="contact-name">${entityDisplayName}${(!isGroup && !entity.isSelfNotes && isBirthdayToday(entity)) ? ' 🎂' : ''} ${badge}</span>
                     <div style="display: flex; align-items: center;">
                         <span class="contact-time">${lastTime}</span>
-                        <i class="fas fa-thumbtack btn-pin ${isPinned ? 'active' : ''}" data-id="${entity.uid}" title="${isPinned ? 'Desfijar' : 'Fijar'} chat"></i>
+                        ${entity.isSelfNotes ? '' : `<i class="fas fa-thumbtack btn-pin ${isPinned ? 'active' : ''}" data-id="${entity.uid}" title="${isPinned ? 'Desfijar' : 'Fijar'} chat"></i>`}
                     </div>
                 </div>
                 <div class="contact-status-row">${contactStatusHtml}</div>
@@ -2133,7 +2148,7 @@ function renderContacts(filter = '') {
 
         // Handle Pin Toggle
         const pinBtn = item.querySelector('.btn-pin');
-        pinBtn.addEventListener('click', (e) => {
+        if (pinBtn) pinBtn.addEventListener('click', (e) => {
             e.stopPropagation(); // Prevents opening the chat
             togglePin(entity.uid);
         });
@@ -2497,7 +2512,7 @@ function cancelReplyMode() {
 // --- Unread / Read Logic ---
 
 function markMessagesAsRead(entity) {
-    if (!auth.currentUser || !entity) return;
+    if (!auth.currentUser || !entity || entity.isSelfNotes) return;
     const uid = auth.currentUser.uid;
 
     const unread = allMessages.filter(m => {
@@ -2683,7 +2698,7 @@ function openChatWith(entity) {
     items.forEach(el => el.classList.remove('active'));
 
     activeContactName.textContent = entity.isGroup ? entity.name : getDisplayName(entity);
-    const avatar = entity.isGroup ?
+    const avatar = entity.isSelfNotes ? NOTES_AVATAR : entity.isGroup ?
         `https://ui-avatars.com/api/?name=${encodeURIComponent(entity.name)}&background=6366f1&color=fff` :
         getAvatarUrl(entity, 'random', 100);
     activeContactImg.src = avatar;
@@ -2694,6 +2709,9 @@ function openChatWith(entity) {
     chatInputArea.style.display = 'flex';
     const headerActions = document.getElementById('chat-header-actions');
     if (headerActions) headerActions.style.display = 'flex';
+    // En "Notas para mí" no tiene sentido llamar (solo buscar)
+    if (btnVideoCall) btnVideoCall.style.display = entity.isSelfNotes ? 'none' : '';
+    if (btnVoiceCall) btnVoiceCall.style.display = entity.isSelfNotes ? 'none' : '';
 
     updateHeaderStatus();
     updatePollButton();
@@ -2924,7 +2942,7 @@ function getTypingText(entity) {
 }
 
 function notifyTyping() {
-    if (!auth.currentUser || !activeChatUser || editingMessageId || draftRestoring) return;
+    if (!auth.currentUser || !activeChatUser || editingMessageId || draftRestoring || activeChatUser.isSelfNotes) return;
     if (messageInput.value.trim() === '') { stopTyping(); return; }
     const now = Date.now();
     if (typingActiveFor !== activeChatUser.uid || now - lastTypingWrite > 3000) {
@@ -3006,6 +3024,7 @@ function getTicksHtml(msg) {
         return `<span class="msg-ticks" title="Enviando"><i class="far fa-clock" style="font-size:10px;letter-spacing:0;"></i></span>`;
     }
     const sender = msg.senderId;
+    if (!msg.groupId && msg.receiverId === sender) return `<span class="msg-ticks" title="Guardado">✓</span>`;
     let recipients;
     if (msg.groupId) {
         const g = allGroups.find(x => x.uid === msg.groupId);
@@ -5070,7 +5089,7 @@ const plusBtn = document.getElementById('plus-btn');
 const plusMenu = document.getElementById('plus-menu');
 function updatePlusMenu() {
     const g = document.getElementById('plus-game');
-    if (g) g.style.display = (activeChatUser && !activeChatUser.isGroup) ? '' : 'none';
+    if (g) g.style.display = activeChatUser ? '' : 'none'; // contra la IA se puede jugar en cualquier chat
 }
 function closePlusMenu() { if (plusMenu) plusMenu.classList.remove('active'); }
 if (plusBtn && plusMenu) {
@@ -5211,8 +5230,9 @@ function rpsOutcome(pa, pb) {
     if (pa === pb) return 'draw';
     return ((pa === 'r' && pb === 's') || (pa === 's' && pb === 'p') || (pa === 'p' && pb === 'r')) ? 'a' : 'b';
 }
-async function createGame(kind) {
-    if (!activeChatUser || activeChatUser.isGroup || !auth.currentUser) return;
+async function createGame(kind, opts) {
+    if (GAME_NEW_KINDS.includes(kind)) return createGameExtra(kind, opts || {});
+    if (!activeChatUser || activeChatUser.isGroup || activeChatUser.isSelfNotes || !auth.currentUser) return;
     const me = auth.currentUser.uid, other = activeChatUser.uid;
     let game, text;
     if (kind === 'ttt') {
@@ -5249,6 +5269,7 @@ async function playRps(msgId, choice) {
 async function gameRematch(msg) {
     const g = msg.game;
     if (!g || !activeChatUser) return;
+    if (GAME_NEW_KINDS.includes(g.kind)) return gameRematchExtra(msg);
     if (g.kind === 'ttt') {
         await sendMessage('🎮 Tres en raya', 'game', false, { game: { kind: 'ttt', board: '---------', x: g.o, o: g.x, turn: g.o, status: 'playing', winner: '' } });
     } else {
@@ -5265,6 +5286,7 @@ function buildGameBox(box, msg) {
     const g = msg.game, me = auth.currentUser.uid;
     box.innerHTML = '';
     box.classList.add('game-box');
+    if (g && GAME_NEW_KINDS.includes(g.kind)) { buildGameBoxExtra(box, msg); return; }
     if (!g || (g.kind !== 'ttt' && g.kind !== 'rps')) { box.textContent = '🎮 Juego'; return; }
 
     if (g.kind === 'ttt') {
@@ -5336,15 +5358,6 @@ function buildGameBox(box, msg) {
         box.appendChild(mkEl('div', 'game-status', iAmPlayer ? ('Elegiste ' + (RPS_ICONS[picks[me]] || '') + '. ⏳ Esperando a ' + nameOfUid(other) + '…') : '⏳ Esperando a los jugadores…'));
     }
 }
-(function setupGameUi() {
-    const b = document.getElementById('plus-game');
-    if (b) b.addEventListener('click', () => { closePlusMenu(); if (gameModal) gameModal.classList.add('active'); });
-    const close = document.getElementById('close-game-modal');
-    if (close) close.addEventListener('click', () => gameModal.classList.remove('active'));
-    document.querySelectorAll('#game-modal .game-choice').forEach(btn => btn.addEventListener('click', () => createGame(btn.dataset.kind)));
-    if (gameModal) gameModal.addEventListener('click', (e) => { if (e.target === gameModal) gameModal.classList.remove('active'); });
-})();
-
 // ───── Cumpleaños ─────
 const BIRTHDAY_MONTHS = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
 function isLeapYear(y) { return (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0; }
@@ -5513,4 +5526,738 @@ function initSeason() {
     const t = document.getElementById('snow-toggle');
     if (t) t.addEventListener('change', () => { setSnowEnabled(t.checked); renderSnow(); });
     initSeason();
+})();
+
+
+// ═══════════════════════════════════════════════════════════════════════════
+// v3.4.24: más juegos (4 en raya, ahorcado, adivina el número, trivial),
+// "enviar o jugar contra la IA" y el chat "Notas para mí"
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ───── Notas para mí ─────
+const NOTES_AVATAR = 'data:image/svg+xml;utf8,' + encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='#fcd34d'/><text x='50' y='68' font-size='54' text-anchor='middle'>📝</text></svg>");
+function selfNotesEntity() {
+    if (!auth.currentUser || !currentUserData) return null;
+    return { uid: auth.currentUser.uid, name: 'Notas para mí', alias: '', role: '', isSelfNotes: true };
+}
+function notifySelfReminder(m) {
+    const t = String(m.text || '').slice(0, 90);
+    showToast('⏰ Recordatorio: ' + t, 7000);
+    try { playNotificationSound(true); } catch (e) { }
+    try {
+        if ('Notification' in window && Notification.permission === 'granted') new Notification('⏰ Recordatorio', { body: t });
+    } catch (e) { /* no crítico */ }
+}
+
+// ───── Juegos: lista, elección "enviar / contra la IA" ─────
+const GAME_LIST = [
+    { kind: 'ttt', icon: '❌⭕', name: 'Tres en raya' },
+    { kind: 'c4', icon: '🔴🟡', name: 'Cuatro en raya' },
+    { kind: 'rps', icon: '✊✋✌️', name: 'Piedra, papel o tijera' },
+    { kind: 'hang', icon: '🔤', name: 'Ahorcado' },
+    { kind: 'guess', icon: '🔢', name: 'Adivina el número' },
+    { kind: 'quiz', icon: '🧠', name: 'Trivial' }
+];
+const GAME_NEW_KINDS = ['c4', 'hang', 'guess', 'quiz'];
+const gameMenu = { step: 'list', kind: null, error: '' };
+function gameInfo(kind) { return GAME_LIST.find(g => g.kind === kind) || { icon: '🎮', name: 'Juego' }; }
+function closeGameMenu() { if (gameModal) gameModal.classList.remove('active'); }
+function canSendGame() { return !!(activeChatUser && !activeChatUser.isGroup && !activeChatUser.isSelfNotes); }
+
+function renderGameMenu() {
+    if (!gameModal) return;
+    const body = gameModal.querySelector('.modal-body');
+    const title = gameModal.querySelector('.modal-header h2');
+    if (!body || !title) return;
+    body.innerHTML = '';
+    if (gameMenu.step === 'list') {
+        title.textContent = '🎮 ¿A qué jugamos?';
+        const box = mkEl('div', 'game-choices');
+        GAME_LIST.forEach(g => {
+            const b = mkEl('button', 'game-choice'); b.type = 'button'; b.dataset.kind = g.kind;
+            b.appendChild(mkEl('span', 'gc-icon', g.icon));
+            b.appendChild(document.createTextNode(' ' + g.name));
+            b.addEventListener('click', () => { gameMenu.step = 'mode'; gameMenu.kind = g.kind; gameMenu.error = ''; renderGameMenu(); });
+            box.appendChild(b);
+        });
+        body.appendChild(box);
+        return;
+    }
+    const info = gameInfo(gameMenu.kind);
+    title.textContent = info.icon + ' ' + info.name;
+    const box = mkEl('div', 'game-choices');
+    if (gameMenu.step === 'mode') {
+        if (canSendGame()) {
+            const s = mkEl('button', 'game-choice game-mode-send'); s.type = 'button';
+            s.appendChild(mkEl('span', 'gc-icon', '💬'));
+            s.appendChild(document.createTextNode(' Enviar a ' + getDisplayName(activeChatUser)));
+            s.addEventListener('click', () => {
+                if (gameMenu.kind === 'hang' || gameMenu.kind === 'guess') { gameMenu.step = 'setup'; gameMenu.error = ''; renderGameMenu(); }
+                else { createGame(gameMenu.kind); }
+            });
+            box.appendChild(s);
+        } else {
+            box.appendChild(mkEl('div', 'game-mode-note', 'En este chat solo se puede jugar contra la IA (para jugar con un amigo, abre su chat privado).'));
+        }
+        const ai = mkEl('button', 'game-choice game-mode-ai'); ai.type = 'button';
+        ai.appendChild(mkEl('span', 'gc-icon', '🤖'));
+        ai.appendChild(document.createTextNode(' Jugar contra la IA'));
+        ai.addEventListener('click', () => { closeGameMenu(); openLocalGame(gameMenu.kind); });
+        box.appendChild(ai);
+    } else if (gameMenu.step === 'setup') {
+        const isHang = gameMenu.kind === 'hang';
+        box.appendChild(mkEl('div', 'game-mode-note', isHang
+            ? 'Escribe la palabra secreta (solo letras, de 3 a 20). ' + getDisplayName(activeChatUser) + ' tendrá que adivinarla.'
+            : 'Piensa un número del 1 al 100. ' + getDisplayName(activeChatUser) + ' tendrá que adivinarlo.'));
+        const inp = mkEl('input'); inp.id = 'game-setup-input'; inp.autocomplete = 'off';
+        if (isHang) { inp.type = 'text'; inp.maxLength = 20; inp.placeholder = 'Palabra secreta…'; }
+        else { inp.type = 'number'; inp.min = '1'; inp.max = '100'; inp.placeholder = 'Número (1-100)'; }
+        box.appendChild(inp);
+        box.appendChild(mkEl('div', 'game-setup-error', gameMenu.error));
+        const ok = mkEl('button', 'btn-login'); ok.type = 'button'; ok.textContent = 'Enviar juego';
+        ok.addEventListener('click', () => submitGameSetup(inp.value));
+        inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submitGameSetup(inp.value); } });
+        box.appendChild(ok);
+        setTimeout(() => inp.focus(), 50);
+    }
+    const back = mkEl('button', 'game-back'); back.type = 'button'; back.textContent = '← Atrás';
+    back.addEventListener('click', () => { gameMenu.step = gameMenu.step === 'setup' ? 'mode' : 'list'; gameMenu.error = ''; renderGameMenu(); });
+    box.appendChild(back);
+    body.appendChild(box);
+}
+function openGameMenu(kind) {
+    gameMenu.step = kind ? 'mode' : 'list'; gameMenu.kind = kind || null; gameMenu.error = '';
+    renderGameMenu();
+    if (gameModal) gameModal.classList.add('active');
+}
+function normalizeHangWord(raw) {
+    return String(raw || '').toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, '');
+}
+function submitGameSetup(raw) {
+    if (gameMenu.kind === 'hang') {
+        const w = normalizeHangWord(raw);
+        if (!/^[A-Z]{3,20}$/.test(w)) { gameMenu.error = 'Usa solo letras (de 3 a 20), sin números ni símbolos.'; renderGameMenu(); return; }
+        if (hasProfanity(String(raw))) { gameMenu.error = 'Esa palabra no está permitida. Elige otra.'; renderGameMenu(); return; }
+        createGame('hang', { word: w });
+    } else {
+        const n = Number(raw);
+        if (raw === '' || !Number.isInteger(n) || n < 1 || n > 100) { gameMenu.error = 'Escribe un número entero del 1 al 100.'; renderGameMenu(); return; }
+        createGame('guess', { secret: n });
+    }
+}
+
+// ───── Datos de los juegos ─────
+const HANG_WORDS = ['GATO', 'PERRO', 'ELEFANTE', 'JIRAFA', 'MARIPOSA', 'ESCUELA', 'BICICLETA', 'CHOCOLATE', 'PLATANO', 'NARANJA', 'DINOSAURIO', 'ORDENADOR', 'FUTBOL', 'BALONCESTO', 'PLAYA', 'MONTANA', 'VOLCAN', 'CASTILLO', 'PIRATA', 'DRAGON', 'ASTRONAUTA', 'COHETE', 'ROBOT', 'HELADO', 'PIZZA', 'GUITARRA', 'TIBURON', 'DELFIN', 'PINGUINO', 'CANGURO', 'CAMISETA', 'MOCHILA', 'BOCADILLO', 'TORMENTA', 'ARCOIRIS'];
+const HANG_MAX_ERRORS = 7;
+// Cada pregunta: [texto, correcta, mala1, mala2] (el orden se mezcla de forma fija según el número de pregunta)
+const QUIZ_BANK = [
+    ['¿Cuántas patas tiene una araña?', '8', '6', '10'],
+    ['¿Cuál es el planeta más grande del Sistema Solar?', 'Júpiter', 'Marte', 'Venus'],
+    ['¿Qué color sale al mezclar azul y amarillo?', 'Verde', 'Naranja', 'Morado'],
+    ['¿Cuál es la capital de España?', 'Madrid', 'Barcelona', 'Sevilla'],
+    ['¿Cuántos días tiene una semana?', '7', '5', '10'],
+    ['¿Qué animal es el "rey de la selva"?', 'El león', 'El oso', 'El lobo'],
+    ['¿Cuántos lados tiene un triángulo?', '3', '4', '5'],
+    ['¿Qué planeta se conoce como "el planeta rojo"?', 'Marte', 'Saturno', 'Mercurio'],
+    ['¿Cuántos meses tiene un año?', '12', '10', '11'],
+    ['¿Cuál es el océano más grande?', 'Pacífico', 'Atlántico', 'Índico'],
+    ['¿Cuál es el animal más grande del mundo?', 'La ballena azul', 'El elefante', 'La jirafa'],
+    ['¿Cuánto es 7 × 8?', '56', '54', '64'],
+    ['¿Qué gas necesitamos respirar para vivir?', 'Oxígeno', 'Helio', 'Hidrógeno'],
+    ['¿En qué país está la Torre Eiffel?', 'Francia', 'Italia', 'Alemania'],
+    ['¿Cuántos continentes hay?', '7', '5', '6'],
+    ['¿Qué parte de la planta absorbe el agua del suelo?', 'La raíz', 'La hoja', 'La flor'],
+    ['¿Qué metal atrae un imán?', 'El hierro', 'El oro', 'La plata'],
+    ['¿En qué estación del año hace más calor?', 'Verano', 'Invierno', 'Otoño'],
+    ['¿Cuántos jugadores de cada equipo hay en el campo en un partido de fútbol?', '11', '9', '12'],
+    ['¿Qué mamífero puede volar?', 'El murciélago', 'El pingüino', 'La ardilla'],
+    ['¿Cuántos colores tiene el arcoíris?', '7', '5', '6'],
+    ['¿Cuál es la capital de Francia?', 'París', 'Londres', 'Roma'],
+    ['¿Qué instrumento tiene teclas blancas y negras?', 'El piano', 'La flauta', 'El tambor'],
+    ['¿Cuánto es 100 ÷ 4?', '25', '20', '40'],
+    ['¿Qué planeta es famoso por sus anillos?', 'Saturno', 'Marte', 'Neptuno'],
+    ['¿Cuál es el hueso más largo del cuerpo humano?', 'El fémur', 'La costilla', 'El húmero'],
+    ['¿Quién pintó "La Mona Lisa"?', 'Leonardo da Vinci', 'Picasso', 'Goya'],
+    ['¿Cuántas horas tiene un día?', '24', '12', '48'],
+    ['¿Qué animal pone huevos?', 'La gallina', 'La vaca', 'El perro'],
+    ['¿Cuál es el animal terrestre más rápido?', 'El guepardo', 'El caballo', 'El elefante']
+];
+const QUIZ_ROUNDS = 5;
+function quizDisplay(qIdx) {
+    const q = QUIZ_BANK[qIdx];
+    const opts = [q[1], q[2], q[3]], rot = qIdx % 3;
+    return { text: q[0], options: opts.map((_, i) => opts[(i + rot) % 3]), correct: (3 - rot) % 3 };
+}
+function quizPick(n) {
+    const idx = QUIZ_BANK.map((_, i) => i);
+    for (let i = idx.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [idx[i], idx[j]] = [idx[j], idx[i]]; }
+    return idx.slice(0, n);
+}
+function quizScore(qs, ansStr) {
+    let s = 0;
+    String(ansStr || '').split('').forEach((ch, i) => { if (qs[i] !== undefined && Number(ch) === quizDisplay(qs[i]).correct) s++; });
+    return s;
+}
+
+// ───── Cuatro en raya: lógica ─────
+const C4_COLS = 7, C4_ROWS = 6;
+function c4Drop(board, col, piece) {
+    if (col < 0 || col >= C4_COLS) return null;
+    for (let r = C4_ROWS - 1; r >= 0; r--) {
+        const i = r * C4_COLS + col;
+        if (board[i] === '-') return board.slice(0, i) + piece + board.slice(i + 1);
+    }
+    return null;
+}
+function c4Winner(board) {
+    const dirs = [[0, 1], [1, 0], [1, 1], [1, -1]];
+    for (let r = 0; r < C4_ROWS; r++) for (let c = 0; c < C4_COLS; c++) {
+        const p = board[r * C4_COLS + c];
+        if (p === '-') continue;
+        for (const [dr, dc] of dirs) {
+            let k = 1;
+            while (k < 4) {
+                const rr = r + dr * k, cc = c + dc * k;
+                if (rr < 0 || rr >= C4_ROWS || cc < 0 || cc >= C4_COLS || board[rr * C4_COLS + cc] !== p) break;
+                k++;
+            }
+            if (k === 4) return p;
+        }
+    }
+    return '';
+}
+function c4Full(board) { return board.indexOf('-') === -1; }
+function c4Moves(board) { const m = []; for (let c = 0; c < C4_COLS; c++) if (board[c] === '-') m.push(c); return m; }
+function c4Eval(board, me) {
+    const opp = me === 'y' ? 'r' : 'y';
+    let score = 0;
+    for (let r = 0; r < C4_ROWS; r++) if (board[r * C4_COLS + 3] === me) score += 3;
+    const dirs = [[0, 1], [1, 0], [1, 1], [1, -1]];
+    for (let r = 0; r < C4_ROWS; r++) for (let c = 0; c < C4_COLS; c++) for (const [dr, dc] of dirs) {
+        let mine = 0, theirs = 0, ok = true;
+        for (let k = 0; k < 4; k++) {
+            const rr = r + dr * k, cc = c + dc * k;
+            if (rr < 0 || rr >= C4_ROWS || cc < 0 || cc >= C4_COLS) { ok = false; break; }
+            const p = board[rr * C4_COLS + cc];
+            if (p === me) mine++; else if (p === opp) theirs++;
+        }
+        if (!ok) continue;
+        if (mine && !theirs) score += mine === 3 ? 5 : mine === 2 ? 2 : 0;
+        if (theirs && !mine) score -= theirs === 3 ? 6 : theirs === 2 ? 2 : 0;
+    }
+    return score;
+}
+function c4Negamax(board, depth, alpha, beta, piece, ai) {
+    const w = c4Winner(board);
+    if (w) return (w === piece ? 1 : -1) * (100000 + depth);
+    const moves = c4Moves(board);
+    if (!moves.length) return 0;
+    if (depth === 0) return (piece === ai ? 1 : -1) * c4Eval(board, ai);
+    moves.sort((a, b) => Math.abs(3 - a) - Math.abs(3 - b));
+    let best = -Infinity;
+    const next = piece === 'r' ? 'y' : 'r';
+    for (const m of moves) {
+        const v = -c4Negamax(c4Drop(board, m, piece), depth - 1, -beta, -alpha, next, ai);
+        if (v > best) best = v;
+        if (v > alpha) alpha = v;
+        if (alpha >= beta) break;
+    }
+    return best;
+}
+function c4Ai(board, level) {
+    const moves = c4Moves(board);
+    if (!moves.length) return -1;
+    const rnd = (a) => a[Math.floor(Math.random() * a.length)];
+    if (level === 'easy') return rnd(moves);
+    for (const m of moves) if (c4Winner(c4Drop(board, m, 'y')) === 'y') return m;
+    for (const m of moves) if (c4Winner(c4Drop(board, m, 'r')) === 'r') return m;
+    if (level === 'normal') {
+        const safe = moves.filter(m => { const nb = c4Drop(board, m, 'y'); const o = c4Moves(nb); return !o.some(x => c4Winner(c4Drop(nb, x, 'r')) === 'r'); });
+        const pool = safe.length ? safe : moves;
+        const center = pool.filter(m => m >= 2 && m <= 4);
+        return rnd(center.length && Math.random() < 0.7 ? center : pool);
+    }
+    let bestV = -Infinity, bestM = moves[0];
+    moves.slice().sort((a, b) => Math.abs(3 - a) - Math.abs(3 - b)).forEach(m => {
+        const v = -c4Negamax(c4Drop(board, m, 'y'), 4, -Infinity, Infinity, 'r', 'y');
+        if (v > bestV) { bestV = v; bestM = m; }
+    });
+    return bestM;
+}
+
+// ───── Tres en raya: IA ─────
+function tttAi(board, level) {
+    const empty = []; for (let i = 0; i < 9; i++) if (board[i] === '-') empty.push(i);
+    if (!empty.length) return -1;
+    const rnd = (a) => a[Math.floor(Math.random() * a.length)];
+    if (level === 'easy') return rnd(empty);
+    const put = (b, i, p) => b.slice(0, i) + p + b.slice(i + 1);
+    for (const i of empty) if (tttWinner(put(board, i, 'o')) === 'o') return i;
+    for (const i of empty) if (tttWinner(put(board, i, 'x')) === 'x') return i;
+    if (level === 'normal') { if (board[4] === '-') return 4; return rnd(empty); }
+    const mm = (b, p) => {
+        const w = tttWinner(b);
+        if (w === 'o') return 1; if (w === 'x') return -1;
+        const em = []; for (let i = 0; i < 9; i++) if (b[i] === '-') em.push(i);
+        if (!em.length) return 0;
+        let best = p === 'o' ? -2 : 2;
+        for (const i of em) { const v = mm(put(b, i, p), p === 'o' ? 'x' : 'o'); best = p === 'o' ? Math.max(best, v) : Math.min(best, v); }
+        return best;
+    };
+    let bestV = -2, bestI = empty[0];
+    empty.forEach(i => { const v = mm(put(board, i, 'o'), 'x'); if (v > bestV) { bestV = v; bestI = i; } });
+    return bestI;
+}
+
+// ───── Piezas de pantalla compartidas (en el chat y contra la IA) ─────
+function c4Render(container, board, canPlay, onCol) {
+    const wrap = mkEl('div', 'c4-wrap');
+    const drops = mkEl('div', 'c4-drops');
+    for (let c = 0; c < C4_COLS; c++) {
+        const b = mkEl('button', 'c4-drop', '⬇'); b.type = 'button'; b.setAttribute('aria-label', 'Columna ' + (c + 1));
+        b.disabled = !(canPlay && board[c] === '-');
+        b.addEventListener('click', (e) => { e.stopPropagation(); onCol(c); });
+        drops.appendChild(b);
+    }
+    wrap.appendChild(drops);
+    const grid = mkEl('div', 'c4-grid');
+    for (let i = 0; i < C4_ROWS * C4_COLS; i++) {
+        const p = board[i];
+        grid.appendChild(mkEl('div', 'c4-cell' + (p === 'r' ? ' r' : p === 'y' ? ' y' : '')));
+    }
+    wrap.appendChild(grid);
+    container.appendChild(wrap);
+}
+function hangErrors(word, letters) { let e = 0; String(letters || '').split('').forEach(l => { if (word.indexOf(l) === -1) e++; }); return e; }
+function hangSolved(word, letters) { return word.split('').every(ch => String(letters || '').indexOf(ch) !== -1); }
+function hangRender(container, word, letters, showWord, canGuess, onLetter) {
+    const errs = hangErrors(word, letters);
+    container.appendChild(mkEl('div', 'hang-lives', '❤️'.repeat(Math.max(0, HANG_MAX_ERRORS - errs)) + '🖤'.repeat(Math.min(HANG_MAX_ERRORS, errs))));
+    const shown = word.split('').map(ch => (String(letters || '').indexOf(ch) !== -1 || showWord) ? ch : '_').join(' ');
+    container.appendChild(mkEl('div', 'hang-word', shown));
+    const kb = mkEl('div', 'hang-kb');
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('').forEach(L => {
+        const used = String(letters || '').indexOf(L) !== -1;
+        const b = mkEl('button', 'hang-key' + (used ? (word.indexOf(L) !== -1 ? ' good' : ' bad') : ''), L);
+        b.type = 'button'; b.disabled = used || !canGuess;
+        b.addEventListener('click', (e) => { e.stopPropagation(); onLetter(L); });
+        kb.appendChild(b);
+    });
+    container.appendChild(kb);
+}
+function guessHint(n, secret) { return n === secret ? '✅' : (n < secret ? '⬆️ más alto' : '⬇️ más bajo'); }
+
+// ───── Juegos en el chat: nuevos tipos ─────
+async function createGameExtra(kind, opts) {
+    if (!canSendGame() || !auth.currentUser) return;
+    const me = auth.currentUser.uid, other = activeChatUser.uid;
+    let game, text;
+    if (kind === 'c4') { game = { kind: 'c4', board: '-'.repeat(C4_ROWS * C4_COLS), r: me, y: other, turn: me, status: 'playing', winner: '' }; text = '🎮 Cuatro en raya'; }
+    else if (kind === 'hang') { game = { kind: 'hang', setter: me, guesser: other, word: opts.word, letters: '', status: 'playing' }; text = '🎮 Ahorcado'; }
+    else if (kind === 'guess') { game = { kind: 'guess', setter: me, guesser: other, secret: opts.secret, guesses: [], status: 'playing' }; text = '🎮 Adivina el número'; }
+    else { game = { kind: 'quiz', a: me, b: other, qs: quizPick(QUIZ_ROUNDS), ans: {}, status: 'playing' }; text = '🎮 Trivial'; }
+    closeGameMenu();
+    await sendMessage(text, 'game', false, { game: game });
+}
+async function updateGame(msgId, next) {
+    try { await db.collection('messages').doc(msgId).update({ game: next }); }
+    catch (e) { console.error('Error en el juego:', e); showToast('No se pudo jugar. Inténtalo otra vez.', 3000); }
+}
+function findGameMsg(msgId, kind) {
+    const m = allMessages.find(x => x.id === msgId);
+    return (m && m.game && m.game.kind === kind && auth.currentUser) ? m : null;
+}
+async function playC4(msgId, col) {
+    const m = findGameMsg(msgId, 'c4'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid;
+    if (g.status !== 'playing' || g.turn !== me) return;
+    const piece = g.r === me ? 'r' : 'y';
+    const board = c4Drop(g.board, col, piece); if (!board) return;
+    const next = Object.assign({}, g, { board: board, turn: g.turn === g.r ? g.y : g.r });
+    if (c4Winner(board)) { next.status = 'won'; next.winner = me; }
+    else if (c4Full(board)) { next.status = 'draw'; next.winner = ''; }
+    await updateGame(msgId, next);
+}
+async function playHang(msgId, letter) {
+    const m = findGameMsg(msgId, 'hang'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid;
+    if (g.status !== 'playing' || g.guesser !== me || !/^[A-Z]$/.test(letter) || String(g.letters || '').indexOf(letter) !== -1) return;
+    const letters = String(g.letters || '') + letter;
+    const next = Object.assign({}, g, { letters: letters });
+    if (hangSolved(g.word, letters)) next.status = 'won';
+    else if (hangErrors(g.word, letters) >= HANG_MAX_ERRORS) next.status = 'lost';
+    await updateGame(msgId, next);
+}
+async function playGuess(msgId, n) {
+    const m = findGameMsg(msgId, 'guess'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid;
+    const prev = Array.isArray(g.guesses) ? g.guesses : [];
+    if (g.status !== 'playing' || g.guesser !== me || !Number.isInteger(n) || n < 1 || n > 100 || prev.indexOf(n) !== -1) return;
+    const next = Object.assign({}, g, { guesses: prev.concat([n]) });
+    if (n === g.secret) next.status = 'won';
+    await updateGame(msgId, next);
+}
+async function playQuiz(msgId, opt) {
+    const m = findGameMsg(msgId, 'quiz'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid;
+    if ((me !== g.a && me !== g.b) || !(opt >= 0 && opt <= 2)) return;
+    const mine = String((g.ans || {})[me] || '');
+    if (mine.length >= g.qs.length) return;
+    try { await db.collection('messages').doc(msgId).update({ ['game.ans.' + me]: mine + String(opt) }); }
+    catch (e) { console.error('Error en el juego:', e); showToast('No se pudo jugar. Inténtalo otra vez.', 3000); }
+}
+function gameRematchExtra(msg) {
+    const g = msg.game;
+    if (g.kind === 'c4') return sendMessage('🎮 Cuatro en raya', 'game', false, { game: { kind: 'c4', board: '-'.repeat(C4_ROWS * C4_COLS), r: g.y, y: g.r, turn: g.y, status: 'playing', winner: '' } });
+    if (g.kind === 'quiz') return sendMessage('🎮 Trivial', 'game', false, { game: { kind: 'quiz', a: g.b, b: g.a, qs: quizPick(QUIZ_ROUNDS), ans: {}, status: 'playing' } });
+    openGameMenu(g.kind); // ahorcado y adivina: quien pulsa piensa la palabra/número
+    if (canSendGame()) { gameMenu.step = 'setup'; renderGameMenu(); }
+}
+function rematchBtn(msg, label) {
+    const r = mkEl('button', 'game-rematch', label || '🔁 Revancha'); r.type = 'button';
+    r.addEventListener('click', (e) => { e.stopPropagation(); gameRematch(msg); });
+    return r;
+}
+function buildGameBoxExtra(box, msg) {
+    const g = msg.game, me = auth.currentUser.uid;
+    if (g.kind === 'c4') {
+        box.appendChild(mkEl('div', 'game-title', '🔴🟡 Cuatro en raya'));
+        box.appendChild(mkEl('div', 'game-players', nameOfUid(g.r) + ' = 🔴  ·  ' + nameOfUid(g.y) + ' = 🟡'));
+        c4Render(box, g.board, g.status === 'playing' && g.turn === me, (c) => playC4(msg.id, c));
+        let status;
+        if (g.status === 'playing') status = g.turn === me ? '👉 Te toca' : '⏳ Turno de ' + nameOfUid(g.turn);
+        else if (g.status === 'draw') status = '🤝 Empate';
+        else status = g.winner === me ? '🎉 ¡Ganaste!' : '😅 Ganó ' + nameOfUid(g.winner);
+        box.appendChild(mkEl('div', 'game-status', status));
+        trackGameResult(msg, g.status === 'playing' ? 'playing' : 'finished', g.status === 'won' ? g.winner : '');
+        if (g.status !== 'playing') box.appendChild(rematchBtn(msg));
+        return;
+    }
+    if (g.kind === 'hang') {
+        const iGuess = me === g.guesser, iSet = me === g.setter;
+        box.appendChild(mkEl('div', 'game-title', '🔤 Ahorcado'));
+        box.appendChild(mkEl('div', 'game-players', iSet ? ('Tu palabra para ' + nameOfUid(g.guesser)) : (nameOfUid(g.setter) + ' ha pensado una palabra')));
+        hangRender(box, String(g.word || ''), g.letters, iSet || g.status !== 'playing', g.status === 'playing' && iGuess, (L) => playHang(msg.id, L));
+        let status;
+        if (g.status === 'playing') status = iGuess ? '👉 Elige una letra' : '⏳ ' + nameOfUid(g.guesser) + ' está adivinando…';
+        else if (g.status === 'won') status = iGuess ? '🎉 ¡La adivinaste!' : '😅 ' + nameOfUid(g.guesser) + ' la adivinó';
+        else status = iGuess ? '😅 Perdiste: era ' + g.word : '🎉 ¡Ganaste! No la adivinó';
+        box.appendChild(mkEl('div', 'game-status', status));
+        const won = g.status === 'won' ? g.guesser : (g.status === 'lost' ? g.setter : '');
+        trackGameResult(msg, g.status === 'playing' ? 'playing' : 'finished', won);
+        if (g.status !== 'playing') box.appendChild(rematchBtn(msg, '🔁 Jugar otra (pienso yo)'));
+        return;
+    }
+    if (g.kind === 'guess') {
+        const iGuess = me === g.guesser, iSet = me === g.setter;
+        const guesses = Array.isArray(g.guesses) ? g.guesses : [];
+        box.appendChild(mkEl('div', 'game-title', '🔢 Adivina el número (1-100)'));
+        box.appendChild(mkEl('div', 'game-players', iSet ? ('Tu número secreto: ' + g.secret) : (nameOfUid(g.setter) + ' ha pensado un número')));
+        if (guesses.length) {
+            const list = mkEl('div', 'guess-list');
+            guesses.slice(-6).forEach(n => list.appendChild(mkEl('div', 'guess-row', n + '  ' + guessHint(n, g.secret))));
+            box.appendChild(list);
+        }
+        if (g.status === 'playing' && iGuess) {
+            const row = mkEl('div', 'guess-input-row');
+            const inp = mkEl('input'); inp.type = 'number'; inp.min = '1'; inp.max = '100'; inp.placeholder = '1-100';
+            const go = mkEl('button', 'guess-go', 'Probar'); go.type = 'button';
+            const send = () => { const n = Number(inp.value); if (inp.value !== '') playGuess(msg.id, n); };
+            go.addEventListener('click', (e) => { e.stopPropagation(); send(); });
+            inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); send(); } });
+            inp.addEventListener('click', (e) => e.stopPropagation());
+            row.appendChild(inp); row.appendChild(go); box.appendChild(row);
+        }
+        let status;
+        if (g.status === 'playing') status = iGuess ? ('👉 Intento ' + (guesses.length + 1)) : '⏳ ' + nameOfUid(g.guesser) + ' está probando…';
+        else status = iGuess ? ('🎉 ¡Lo adivinaste en ' + guesses.length + (guesses.length === 1 ? ' intento!' : ' intentos!')) : ('😮 ' + nameOfUid(g.guesser) + ' lo adivinó en ' + guesses.length + (guesses.length === 1 ? ' intento' : ' intentos'));
+        box.appendChild(mkEl('div', 'game-status', status));
+        trackGameResult(msg, g.status === 'playing' ? 'playing' : 'finished', g.status === 'won' ? g.guesser : '');
+        if (g.status !== 'playing') box.appendChild(rematchBtn(msg, '🔁 Jugar otra (pienso yo)'));
+        return;
+    }
+    // Trivial
+    const qs = Array.isArray(g.qs) ? g.qs : [];
+    const ans = g.ans || {};
+    const players = [g.a, g.b];
+    const iPlay = players.indexOf(me) !== -1;
+    const mineStr = String(ans[me] || '');
+    const bothDone = players.every(u => String(ans[u] || '').length >= qs.length);
+    box.appendChild(mkEl('div', 'game-title', '🧠 Trivial (' + qs.length + ' preguntas)'));
+    box.appendChild(mkEl('div', 'game-players', nameOfUid(g.a) + '  vs  ' + nameOfUid(g.b)));
+    if (bothDone) {
+        const sa = quizScore(qs, ans[g.a]), sb = quizScore(qs, ans[g.b]);
+        const row = mkEl('div', 'rps-reveal');
+        [[g.a, sa], [g.b, sb]].forEach(([u, s]) => {
+            const side = mkEl('div', 'rps-side');
+            side.appendChild(mkEl('div', 'rps-icon', s + '/' + qs.length));
+            side.appendChild(mkEl('div', 'rps-who', nameOfUid(u)));
+            row.appendChild(side);
+        });
+        box.appendChild(row);
+        const winner = sa === sb ? '' : (sa > sb ? g.a : g.b);
+        box.appendChild(mkEl('div', 'game-status', sa === sb ? '🤝 Empate' : (winner === me ? '🎉 ¡Ganaste!' : '😅 Ganó ' + nameOfUid(winner))));
+        trackGameResult(msg, 'finished', winner);
+        box.appendChild(rematchBtn(msg));
+        return;
+    }
+    trackGameResult(msg, 'playing', '');
+    if (iPlay && mineStr.length < qs.length) {
+        const qd = quizDisplay(qs[mineStr.length]);
+        box.appendChild(mkEl('div', 'quiz-progress', 'Pregunta ' + (mineStr.length + 1) + ' de ' + qs.length));
+        box.appendChild(mkEl('div', 'quiz-q', qd.text));
+        const opts = mkEl('div', 'quiz-options');
+        qd.options.forEach((t, i) => {
+            const b = mkEl('button', 'quiz-opt', t); b.type = 'button';
+            b.addEventListener('click', (e) => { e.stopPropagation(); playQuiz(msg.id, i); });
+            opts.appendChild(b);
+        });
+        box.appendChild(opts);
+    } else if (iPlay) {
+        const other = me === g.a ? g.b : g.a;
+        box.appendChild(mkEl('div', 'game-status', 'Tu resultado: ' + quizScore(qs, mineStr) + '/' + qs.length + '. ⏳ Esperando a ' + nameOfUid(other) + '…'));
+    } else {
+        box.appendChild(mkEl('div', 'game-status', '⏳ Esperando a los jugadores…'));
+    }
+}
+
+// ───── Jugar contra la IA (ventana propia, no se envía nada al chat) ─────
+let localGameCleanup = null;
+function closeLocalGame() {
+    if (localGameCleanup) { try { localGameCleanup(); } catch (e) { } localGameCleanup = null; }
+    const ov = document.getElementById('local-game');
+    if (ov) ov.style.display = 'none';
+}
+function openLocalGame(kind) {
+    let ov = document.getElementById('local-game');
+    if (!ov) {
+        ov = mkEl('div'); ov.id = 'local-game';
+        ov.innerHTML = '<div class="local-game-card"><div class="local-game-head"><h3 id="local-game-title"></h3><button type="button" id="local-game-close" title="Cerrar">✕</button></div><div id="local-game-body"></div></div>';
+        document.body.appendChild(ov);
+        ov.querySelector('#local-game-close').addEventListener('click', closeLocalGame);
+        ov.addEventListener('click', (e) => { if (e.target === ov) closeLocalGame(); });
+    }
+    if (localGameCleanup) { try { localGameCleanup(); } catch (e) { } localGameCleanup = null; }
+    const info = gameInfo(kind);
+    ov.querySelector('#local-game-title').textContent = info.icon + ' ' + info.name + ' · contra la IA';
+    const body = ov.querySelector('#local-game-body');
+    body.innerHTML = '';
+    ov.style.display = 'flex';
+    const timers = [];
+    localGameCleanup = () => timers.forEach(clearTimeout);
+    const later = (fn, ms) => { const t = setTimeout(fn, ms); timers.push(t); };
+    const runners = { ttt: localTtt, c4: localC4, rps: localRps, hang: localHang, guess: localGuess, quiz: localQuiz };
+    (runners[kind] || localTtt)(body, later);
+}
+function levelSelect(onChange) {
+    const row = mkEl('div', 'local-level');
+    row.appendChild(mkEl('span', '', 'Nivel:'));
+    const sel = mkEl('select');
+    [['easy', 'Fácil'], ['normal', 'Normal'], ['hard', 'Difícil']].forEach(([v, t]) => { const o = mkEl('option', '', t); o.value = v; if (v === 'normal') o.selected = true; sel.appendChild(o); });
+    sel.addEventListener('change', () => onChange(sel.value));
+    row.appendChild(sel);
+    return { row: row, get: () => sel.value };
+}
+function playAgainBtn(fn) { const b = mkEl('button', 'btn-login local-again', '🔁 Otra partida'); b.type = 'button'; b.addEventListener('click', fn); return b; }
+
+function localTtt(body, later) {
+    let board, over, thinking = false;
+    const lv = levelSelect(() => start());
+    function start() { board = '---------'; over = false; thinking = false; draw('👉 Empiezas tú (✕)'); }
+    function draw(status) {
+        body.innerHTML = '';
+        body.appendChild(lv.row);
+        const grid = mkEl('div', 'ttt-grid');
+        for (let i = 0; i < 9; i++) {
+            const c = board[i];
+            const cell = mkEl('button', 'ttt-cell' + (c === 'x' ? ' x' : c === 'o' ? ' o' : ''), c === 'x' ? '✕' : c === 'o' ? '○' : '');
+            cell.type = 'button'; cell.disabled = over || thinking || c !== '-';
+            cell.addEventListener('click', () => human(i));
+            grid.appendChild(cell);
+        }
+        body.appendChild(mkEl('div', 'local-center')).appendChild(grid);
+        body.appendChild(mkEl('div', 'game-status', status));
+        if (over) body.appendChild(playAgainBtn(start));
+    }
+    function finish() {
+        const w = tttWinner(board);
+        if (w === 'x') { over = true; draw('🎉 ¡Ganaste!'); fireConfetti(); return true; }
+        if (w === 'o') { over = true; draw('😅 Ganó la IA'); return true; }
+        if (board.indexOf('-') === -1) { over = true; draw('🤝 Empate'); return true; }
+        return false;
+    }
+    function human(i) {
+        if (over || thinking || board[i] !== '-') return;
+        board = board.slice(0, i) + 'x' + board.slice(i + 1);
+        if (finish()) return;
+        thinking = true; draw('🤖 Pensando…');
+        later(() => {
+            const m = tttAi(board, lv.get());
+            if (m >= 0) board = board.slice(0, m) + 'o' + board.slice(m + 1);
+            thinking = false;
+            if (!finish()) draw('👉 Te toca');
+        }, 450);
+    }
+    start();
+}
+function localC4(body, later) {
+    let board, over, thinking = false;
+    const lv = levelSelect(() => start());
+    function start() { board = '-'.repeat(C4_ROWS * C4_COLS); over = false; thinking = false; draw('👉 Empiezas tú (🔴)'); }
+    function draw(status) {
+        body.innerHTML = '';
+        body.appendChild(lv.row);
+        const holder = mkEl('div', 'local-center');
+        c4Render(holder, board, !over && !thinking, human);
+        body.appendChild(holder);
+        body.appendChild(mkEl('div', 'game-status', status));
+        if (over) body.appendChild(playAgainBtn(start));
+    }
+    function finish() {
+        const w = c4Winner(board);
+        if (w === 'r') { over = true; draw('🎉 ¡Ganaste!'); fireConfetti(); return true; }
+        if (w === 'y') { over = true; draw('😅 Ganó la IA'); return true; }
+        if (c4Full(board)) { over = true; draw('🤝 Empate'); return true; }
+        return false;
+    }
+    function human(col) {
+        if (over || thinking) return;
+        const nb = c4Drop(board, col, 'r'); if (!nb) return;
+        board = nb;
+        if (finish()) return;
+        thinking = true; draw('🤖 Pensando…');
+        later(() => {
+            const m = c4Ai(board, lv.get());
+            if (m >= 0) board = c4Drop(board, m, 'y');
+            thinking = false;
+            if (!finish()) draw('👉 Te toca');
+        }, 500);
+    }
+    start();
+}
+function localRps(body, later) {
+    let me = 0, ai = 0, last = '';
+    function draw() {
+        body.innerHTML = '';
+        body.appendChild(mkEl('div', 'game-status', 'Tú ' + me + '  ·  IA ' + ai));
+        if (last) body.appendChild(mkEl('div', 'game-players', last));
+        const row = mkEl('div', 'rps-choices');
+        ['r', 'p', 's'].forEach(k => {
+            const b = mkEl('button', 'rps-btn', RPS_ICONS[k]); b.type = 'button'; b.title = RPS_NAMES[k];
+            b.addEventListener('click', () => {
+                const picks = ['r', 'p', 's'], a = picks[Math.floor(Math.random() * 3)];
+                const out = rpsOutcome(k, a);
+                if (out === 'a') { me++; fireConfetti(); } else if (out === 'b') ai++;
+                last = RPS_ICONS[k] + '  vs  ' + RPS_ICONS[a] + '  →  ' + (out === 'draw' ? '🤝 Empate' : out === 'a' ? '🎉 ¡Ganas!' : '😅 Gana la IA');
+                draw();
+            });
+            row.appendChild(b);
+        });
+        body.appendChild(row);
+        body.appendChild(mkEl('div', 'local-note', 'Elige una opción para jugar otra ronda.'));
+    }
+    draw();
+}
+function localHang(body) {
+    let word, letters, over;
+    function start() { word = HANG_WORDS[Math.floor(Math.random() * HANG_WORDS.length)]; letters = ''; over = false; draw(); }
+    function draw() {
+        body.innerHTML = '';
+        body.appendChild(mkEl('div', 'game-players', 'La IA ha pensado una palabra de ' + word.length + ' letras'));
+        hangRender(body, word, letters, over, !over, (L) => {
+            letters += L;
+            if (hangSolved(word, letters)) { over = true; draw(); fireConfetti(); return; }
+            if (hangErrors(word, letters) >= HANG_MAX_ERRORS) over = true;
+            draw();
+        });
+        if (over) {
+            const won = hangSolved(word, letters);
+            body.appendChild(mkEl('div', 'game-status', won ? '🎉 ¡La adivinaste!' : '😅 Perdiste: era ' + word));
+            body.appendChild(playAgainBtn(start));
+        } else body.appendChild(mkEl('div', 'game-status', '👉 Elige una letra'));
+    }
+    start();
+}
+function localGuess(body) {
+    let secret, tries, msg, over;
+    const BEST_KEY = 'chatsek-guess-best';
+    function best() { try { return Number(localStorage.getItem(BEST_KEY)) || 0; } catch (e) { return 0; } }
+    function start() { secret = 1 + Math.floor(Math.random() * 100); tries = []; msg = 'He pensado un número del 1 al 100. ¿Cuál es?'; over = false; draw(); }
+    function draw() {
+        body.innerHTML = '';
+        body.appendChild(mkEl('div', 'game-players', msg));
+        if (tries.length) {
+            const list = mkEl('div', 'guess-list');
+            tries.slice(-6).forEach(n => list.appendChild(mkEl('div', 'guess-row', n + '  ' + guessHint(n, secret))));
+            body.appendChild(list);
+        }
+        if (!over) {
+            const row = mkEl('div', 'guess-input-row');
+            const inp = mkEl('input'); inp.type = 'number'; inp.min = '1'; inp.max = '100'; inp.placeholder = '1-100';
+            const go = mkEl('button', 'guess-go', 'Probar'); go.type = 'button';
+            const send = () => {
+                const n = Number(inp.value);
+                if (inp.value === '' || !Number.isInteger(n) || n < 1 || n > 100) { msg = 'Escribe un número entero del 1 al 100.'; draw(); return; }
+                if (tries.indexOf(n) !== -1) { msg = 'Ese ya lo probaste.'; draw(); return; }
+                tries.push(n);
+                if (n === secret) {
+                    over = true;
+                    const b = best();
+                    msg = '🎉 ¡Lo adivinaste en ' + tries.length + (tries.length === 1 ? ' intento!' : ' intentos!');
+                    if (!b || tries.length < b) { try { localStorage.setItem(BEST_KEY, String(tries.length)); } catch (e) { } msg += ' ¡Nuevo récord!'; }
+                    else msg += ' (tu récord: ' + b + ')';
+                    draw(); fireConfetti(); return;
+                }
+                msg = n < secret ? '⬆️ Más alto' : '⬇️ Más bajo';
+                draw();
+            };
+            go.addEventListener('click', send);
+            inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); send(); } });
+            row.appendChild(inp); row.appendChild(go); body.appendChild(row);
+            setTimeout(() => inp.focus(), 30);
+        } else body.appendChild(playAgainBtn(start));
+        const b = best();
+        if (b) body.appendChild(mkEl('div', 'local-note', '🏆 Tu récord: ' + b + (b === 1 ? ' intento' : ' intentos')));
+    }
+    start();
+}
+function localQuiz(body) {
+    let qs, i, score, answered;
+    function start() { qs = quizPick(QUIZ_ROUNDS); i = 0; score = 0; answered = -1; draw(); }
+    function draw() {
+        body.innerHTML = '';
+        if (i >= qs.length) {
+            body.appendChild(mkEl('div', 'rps-icon local-score', score + '/' + qs.length));
+            body.appendChild(mkEl('div', 'game-status', score === qs.length ? '🏆 ¡Perfecto!' : score >= 3 ? '🎉 ¡Muy bien!' : '💪 ¡Sigue practicando!'));
+            if (score >= 4) fireConfetti();
+            body.appendChild(playAgainBtn(start));
+            return;
+        }
+        const qd = quizDisplay(qs[i]);
+        body.appendChild(mkEl('div', 'quiz-progress', 'Pregunta ' + (i + 1) + ' de ' + qs.length + ' · Aciertos: ' + score));
+        body.appendChild(mkEl('div', 'quiz-q', qd.text));
+        const opts = mkEl('div', 'quiz-options');
+        qd.options.forEach((t, k) => {
+            let cls = 'quiz-opt';
+            if (answered >= 0) { if (k === qd.correct) cls += ' good'; else if (k === answered) cls += ' bad'; }
+            const b = mkEl('button', cls, t); b.type = 'button'; b.disabled = answered >= 0;
+            b.addEventListener('click', () => { answered = k; if (k === qd.correct) score++; draw(); });
+            opts.appendChild(b);
+        });
+        body.appendChild(opts);
+        if (answered >= 0) {
+            const nx = mkEl('button', 'btn-login local-again', i + 1 >= qs.length ? 'Ver resultado' : 'Siguiente ➜'); nx.type = 'button';
+            nx.addEventListener('click', () => { i++; answered = -1; draw(); });
+            body.appendChild(nx);
+        }
+    }
+    start();
+}
+
+(function setupGameUi424() {
+    const b = document.getElementById('plus-game');
+    if (b) b.addEventListener('click', () => { closePlusMenu(); openGameMenu(null); });
+    const close = document.getElementById('close-game-modal');
+    if (close) close.addEventListener('click', closeGameMenu);
+    if (gameModal) gameModal.addEventListener('click', (e) => { if (e.target === gameModal) closeGameMenu(); });
 })();
