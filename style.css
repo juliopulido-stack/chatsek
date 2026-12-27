@@ -3436,3 +3436,74 @@ html[data-chatbg="xmas"] .chat-messages { background-image: url("data:image/svg+
     background: #f59e0b;
     color: #fff;
 }
+
+/* ═══ v3.4.24: más juegos, jugar contra la IA y "Notas para mí" ═══ */
+
+.game-mode-note { font-size: 14px; color: var(--text-secondary); line-height: 1.45; padding: 4px 2px 8px; }
+.game-setup-error { color: var(--error); font-size: 13px; min-height: 18px; }
+.game-back { background: none; border: none; color: var(--primary-dark); font-size: 14px; font-weight: 600; cursor: pointer; padding: 8px; font-family: inherit; }
+.game-choices input { padding: 12px; border-radius: 10px; border: 1px solid var(--border-color); background: var(--input-bg); color: var(--text-primary); font-size: 16px; width: 100%; }
+
+/* Cuatro en raya */
+.c4-wrap { display: flex; flex-direction: column; gap: 3px; align-items: center; }
+.c4-drops, .c4-grid { display: grid; grid-template-columns: repeat(7, 30px); gap: 4px; }
+.c4-drop { height: 22px; border: none; border-radius: 6px; background: rgba(255, 255, 255, 0.85); font-size: 11px; cursor: pointer; padding: 0; }
+.c4-drop:disabled { opacity: 0.3; cursor: default; }
+.c4-grid { background: #1d4ed8; padding: 6px; border-radius: 10px; }
+.c4-cell { width: 30px; height: 30px; border-radius: 50%; background: #dbeafe; }
+.c4-cell.r { background: #ef4444; }
+.c4-cell.y { background: #facc15; }
+
+/* Ahorcado */
+.hang-lives { font-size: 14px; letter-spacing: 1px; }
+.hang-word { font-size: 24px; font-weight: 800; letter-spacing: 2px; font-family: monospace; text-align: center; overflow-wrap: anywhere; }
+.hang-kb { display: grid; grid-template-columns: repeat(9, 1fr); gap: 3px; max-width: 290px; }
+.hang-key { border: none; border-radius: 6px; background: rgba(255, 255, 255, 0.92); color: #1e293b; font-weight: 700; font-size: 13px; padding: 6px 0; cursor: pointer; font-family: inherit; }
+.hang-key:disabled { cursor: default; opacity: 0.55; }
+.hang-key.good { background: #86efac; opacity: 1; }
+.hang-key.bad { background: #fca5a5; opacity: 1; }
+
+/* Adivina el número */
+.guess-list { display: flex; flex-direction: column; gap: 2px; font-size: 13px; text-align: center; }
+.guess-input-row { display: flex; gap: 6px; }
+.guess-input-row input { width: 90px; padding: 8px; border-radius: 8px; border: 1px solid var(--border-color); background: #fff; color: #1e293b; font-size: 16px; }
+.guess-go { border: none; border-radius: 8px; background: var(--primary-dark); color: #fff; font-weight: 700; padding: 0 14px; cursor: pointer; font-family: inherit; }
+
+/* Trivial */
+.quiz-progress { font-size: 12px; opacity: 0.85; }
+.quiz-q { font-weight: 700; font-size: 15px; text-align: center; overflow-wrap: anywhere; }
+.quiz-options { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+.quiz-opt { border: 2px solid rgba(66, 165, 245, 0.35); background: rgba(255, 255, 255, 0.92); color: #1e293b; border-radius: 10px; padding: 8px 10px; font-size: 14px; cursor: pointer; text-align: left; font-family: inherit; }
+.quiz-opt:disabled { cursor: default; }
+.quiz-opt.good { background: #86efac; border-color: #22c55e; }
+.quiz-opt.bad { background: #fca5a5; border-color: #ef4444; }
+.local-score { text-align: center; font-size: 56px; }
+
+/* Ventana "contra la IA" */
+#local-game { position: fixed; inset: 0; z-index: 100003; display: none; align-items: center; justify-content: center; background: rgba(15, 23, 42, 0.65); padding: 14px; }
+.local-game-card { width: min(94vw, 400px); max-height: 92vh; max-height: 92dvh; overflow-y: auto; background: var(--bg-panel); color: var(--text-primary); border-radius: 16px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5); }
+.local-game-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; background: var(--primary); color: #fff; border-radius: 16px 16px 0 0; }
+.local-game-head h3 { font-size: 15px; }
+.local-game-head button { background: rgba(255, 255, 255, 0.2); border: none; color: #fff; width: 30px; height: 30px; border-radius: 50%; cursor: pointer; }
+#local-game-body { padding: 16px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
+#local-game-body .game-status, #local-game-body .game-players { color: var(--text-primary); }
+#local-game-body .ttt-cell, #local-game-body .rps-btn { background: var(--bg-color); border: 1px solid var(--border-color); }
+#local-game-body .hang-key { background: var(--bg-color); color: var(--text-primary); border: 1px solid var(--border-color); }
+#local-game-body .hang-key.good { background: #86efac; color: #1e293b; }
+#local-game-body .hang-key.bad { background: #fca5a5; color: #1e293b; }
+#local-game-body .quiz-opt { background: var(--bg-color); color: var(--text-primary); }
+#local-game-body .quiz-opt.good { background: #86efac; color: #1e293b; }
+#local-game-body .quiz-opt.bad { background: #fca5a5; color: #1e293b; }
+#local-game-body .guess-input-row input { background: var(--input-bg); color: var(--text-primary); }
+#local-game-body .c4-drop { background: var(--bg-color); color: var(--text-primary); border: 1px solid var(--border-color); }
+.local-level { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.local-level select { padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border-color); background: var(--input-bg); color: var(--text-primary); font-size: 14px; }
+.local-center { display: flex; justify-content: center; }
+.local-note { font-size: 12px; color: var(--text-secondary); text-align: center; }
+.local-again { width: 100%; }
+
+@media (max-width: 380px) {
+    .c4-drops, .c4-grid { grid-template-columns: repeat(7, 26px); }
+    .c4-cell { width: 26px; height: 26px; }
+    .hang-kb { grid-template-columns: repeat(7, 1fr); }
+}
