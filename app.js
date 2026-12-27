@@ -20,7 +20,7 @@ try {
             new firebase.appCheck.ReCaptchaV3Provider('6LdyqYMsAAAAAPjGQD-PSjuIjarpCBXO-E-sw9sW'),
             true
         );
-        console.log("ChatSEK v3.4.24 - App Check activado.");
+        console.log("ChatSEK v3.4.25 - App Check activado.");
     }
 } catch (e) {
     console.error("App Check error:", e.message);
@@ -1772,6 +1772,7 @@ function setupMessagesListener() {
 
         renderContacts();
         if (activeChatUser) renderMessages();
+        refreshGameFull();
     }
 
     function processSnapshot(snapshot, bucket) {
@@ -5269,6 +5270,7 @@ async function playRps(msgId, choice) {
 async function gameRematch(msg) {
     const g = msg.game;
     if (!g || !activeChatUser) return;
+    closeGameFull();
     if (GAME_NEW_KINDS.includes(g.kind)) return gameRematchExtra(msg);
     if (g.kind === 'ttt') {
         await sendMessage('🎮 Tres en raya', 'game', false, { game: { kind: 'ttt', board: '---------', x: g.o, o: g.x, turn: g.o, status: 'playing', winner: '' } });
@@ -5283,6 +5285,14 @@ function trackGameResult(msg, state, winnerUid) {
     if (prev === 'playing' && state === 'finished' && winnerUid && auth.currentUser && winnerUid === auth.currentUser.uid) fireConfetti();
 }
 function buildGameBox(box, msg) {
+    buildGameBoxInner(box, msg);
+    if (box.dataset.full !== '1' && msg.game) {
+        const b = mkEl('button', 'game-expand', '⛶ Pantalla completa'); b.type = 'button';
+        b.addEventListener('click', (e) => { e.stopPropagation(); openGameFull(msg.id); });
+        box.appendChild(b);
+    }
+}
+function buildGameBoxInner(box, msg) {
     const g = msg.game, me = auth.currentUser.uid;
     box.innerHTML = '';
     box.classList.add('game-box');
@@ -5559,7 +5569,7 @@ const GAME_LIST = [
     { kind: 'quiz', icon: '🧠', name: 'Trivial' }
 ];
 const GAME_NEW_KINDS = ['c4', 'hang', 'guess', 'quiz'];
-const gameMenu = { step: 'list', kind: null, error: '' };
+const gameMenu = { step: 'list', kind: null, error: '', cat: '', word: '' };
 function gameInfo(kind) { return GAME_LIST.find(g => g.kind === kind) || { icon: '🎮', name: 'Juego' }; }
 function closeGameMenu() { if (gameModal) gameModal.classList.remove('active'); }
 function canSendGame() { return !!(activeChatUser && !activeChatUser.isGroup && !activeChatUser.isSelfNotes); }
@@ -5610,9 +5620,20 @@ function renderGameMenu() {
             ? 'Escribe la palabra secreta (solo letras, de 3 a 20). ' + getDisplayName(activeChatUser) + ' tendrá que adivinarla.'
             : 'Piensa un número del 1 al 100. ' + getDisplayName(activeChatUser) + ' tendrá que adivinarlo.'));
         const inp = mkEl('input'); inp.id = 'game-setup-input'; inp.autocomplete = 'off';
-        if (isHang) { inp.type = 'text'; inp.maxLength = 20; inp.placeholder = 'Palabra secreta…'; }
+        if (isHang) { inp.type = 'text'; inp.maxLength = 20; inp.placeholder = 'Palabra secreta…'; inp.value = gameMenu.word || ''; inp.addEventListener('input', () => { gameMenu.word = inp.value; }); }
         else { inp.type = 'number'; inp.min = '1'; inp.max = '100'; inp.placeholder = 'Número (1-100)'; }
         box.appendChild(inp);
+        if (isHang) {
+            box.appendChild(mkEl('div', 'game-mode-note', '📂 Categoría (ayuda a adivinar):'));
+            const cg = mkEl('div', 'hang-cat-grid');
+            HANG_CATS.forEach(c => {
+                const cb = mkEl('button', 'hang-cat-opt' + (gameMenu.cat === c.id ? ' selected' : ''), c.icon + ' ' + c.name);
+                cb.type = 'button'; cb.dataset.cat = c.id;
+                cb.addEventListener('click', () => { gameMenu.cat = c.id; gameMenu.error = ''; renderGameMenu(); });
+                cg.appendChild(cb);
+            });
+            box.appendChild(cg);
+        }
         box.appendChild(mkEl('div', 'game-setup-error', gameMenu.error));
         const ok = mkEl('button', 'btn-login'); ok.type = 'button'; ok.textContent = 'Enviar juego';
         ok.addEventListener('click', () => submitGameSetup(inp.value));
@@ -5626,7 +5647,7 @@ function renderGameMenu() {
     body.appendChild(box);
 }
 function openGameMenu(kind) {
-    gameMenu.step = kind ? 'mode' : 'list'; gameMenu.kind = kind || null; gameMenu.error = '';
+    gameMenu.step = kind ? 'mode' : 'list'; gameMenu.kind = kind || null; gameMenu.error = ''; gameMenu.cat = ''; gameMenu.word = '';
     renderGameMenu();
     if (gameModal) gameModal.classList.add('active');
 }
@@ -5638,7 +5659,8 @@ function submitGameSetup(raw) {
         const w = normalizeHangWord(raw);
         if (!/^[A-Z]{3,20}$/.test(w)) { gameMenu.error = 'Usa solo letras (de 3 a 20), sin números ni símbolos.'; renderGameMenu(); return; }
         if (hasProfanity(String(raw))) { gameMenu.error = 'Esa palabra no está permitida. Elige otra.'; renderGameMenu(); return; }
-        createGame('hang', { word: w });
+        if (!hangCat(gameMenu.cat)) { gameMenu.error = '¡Selecciona categoría!'; renderGameMenu(); return; }
+        createGame('hang', { word: w, cat: gameMenu.cat });
     } else {
         const n = Number(raw);
         if (raw === '' || !Number.isInteger(n) || n < 1 || n > 100) { gameMenu.error = 'Escribe un número entero del 1 al 100.'; renderGameMenu(); return; }
@@ -5647,7 +5669,33 @@ function submitGameSetup(raw) {
 }
 
 // ───── Datos de los juegos ─────
-const HANG_WORDS = ['GATO', 'PERRO', 'ELEFANTE', 'JIRAFA', 'MARIPOSA', 'ESCUELA', 'BICICLETA', 'CHOCOLATE', 'PLATANO', 'NARANJA', 'DINOSAURIO', 'ORDENADOR', 'FUTBOL', 'BALONCESTO', 'PLAYA', 'MONTANA', 'VOLCAN', 'CASTILLO', 'PIRATA', 'DRAGON', 'ASTRONAUTA', 'COHETE', 'ROBOT', 'HELADO', 'PIZZA', 'GUITARRA', 'TIBURON', 'DELFIN', 'PINGUINO', 'CANGURO', 'CAMISETA', 'MOCHILA', 'BOCADILLO', 'TORMENTA', 'ARCOIRIS'];
+const HANG_CATS = [
+    { id: 'animales', icon: '🐶', name: 'Animales', words: ['GATO', 'PERRO', 'ELEFANTE', 'JIRAFA', 'MARIPOSA', 'TIBURON', 'DELFIN', 'PINGUINO', 'CANGURO', 'CABALLO', 'TORTUGA', 'LEON', 'CEBRA', 'HIPOPOTAMO', 'COCODRILO', 'GALLINA', 'CONEJO', 'MONO'] },
+    { id: 'comida', icon: '🍫', name: 'Comida y chuches', words: ['CHOCOLATE', 'PLATANO', 'NARANJA', 'HELADO', 'PIZZA', 'BOCADILLO', 'GALLETA', 'TORTILLA', 'PALOMITAS', 'HAMBURGUESA', 'CARAMELO', 'MANZANA', 'FRESA', 'PATATAS', 'GOMINOLAS', 'PIRULETA', 'ESPAGUETIS', 'SANDIA'] },
+    { id: 'colores', icon: '🎨', name: 'Colores y formas', words: ['ROJO', 'AZUL', 'VERDE', 'AMARILLO', 'MORADO', 'ROSA', 'NEGRO', 'BLANCO', 'CIRCULO', 'CUADRADO', 'TRIANGULO', 'RECTANGULO', 'ESTRELLA', 'CORAZON', 'OVALO', 'ROMBO', 'GRIS', 'MARRON'] },
+    { id: 'ropa', icon: '👕', name: 'Ropa y accesorios', words: ['CAMISETA', 'MOCHILA', 'ZAPATILLAS', 'PANTALON', 'GORRA', 'BUFANDA', 'GUANTES', 'CALCETINES', 'SUDADERA', 'CHAQUETA', 'RELOJ', 'GAFAS', 'CINTURON', 'ABRIGO', 'BANADOR', 'PIJAMA', 'FALDA', 'BOTAS'] },
+    { id: 'casa', icon: '🏠', name: 'La casa', words: ['SOFA', 'CAMA', 'NEVERA', 'COCINA', 'BANO', 'TELEVISION', 'ARMARIO', 'VENTANA', 'PUERTA', 'ESCALERAS', 'LAMPARA', 'ALFOMBRA', 'MESA', 'SILLA', 'JARDIN', 'GARAJE', 'TERRAZA', 'ESPEJO'] },
+    { id: 'videojuegos', icon: '🎮', name: 'Videojuegos', words: ['MINECRAFT', 'FORTNITE', 'ROBLOX', 'MARIO', 'ZELDA', 'POKEMON', 'PACMAN', 'TETRIS', 'SONIC', 'CREEPER', 'MANDO', 'CONSOLA', 'PERSONAJE', 'NIVEL', 'FIFA', 'BRAWLSTARS', 'AMONGUS', 'KIRBY'] },
+    { id: 'peliculas', icon: '🎬', name: 'Películas y dibujos', words: ['SHREK', 'FROZEN', 'COCO', 'ENCANTO', 'BOBESPONJA', 'PEPPAPIG', 'DORAEMON', 'SIMBA', 'NEMO', 'BUZZ', 'WOODY', 'MULAN', 'ALADDIN', 'MOANA', 'PINOCHO', 'DUMBO', 'SPIDERMAN', 'BATMAN'] },
+    { id: 'deportes', icon: '⚽', name: 'Deportes', words: ['FUTBOL', 'BALONCESTO', 'TENIS', 'NATACION', 'ATLETISMO', 'CICLISMO', 'BALONMANO', 'VOLEIBOL', 'GIMNASIA', 'PADEL', 'JUDO', 'KARATE', 'RUGBY', 'BEISBOL', 'HOCKEY', 'BOXEO', 'PATINAJE', 'SURF'] },
+    { id: 'musica', icon: '🎵', name: 'Música', words: ['GUITARRA', 'PIANO', 'BATERIA', 'VIOLIN', 'FLAUTA', 'TROMPETA', 'CANCION', 'CANTANTE', 'MICROFONO', 'CONCIERTO', 'MELODIA', 'RITMO', 'TAMBOR', 'ACORDEON', 'ARPA', 'SAXOFON', 'ORQUESTA', 'DISCO'] },
+    { id: 'paises', icon: '🌍', name: 'Países y ciudades', words: ['ESPANA', 'FRANCIA', 'ITALIA', 'PORTUGAL', 'ALEMANIA', 'MEXICO', 'JAPON', 'BRASIL', 'ARGENTINA', 'MADRID', 'BARCELONA', 'SEVILLA', 'PARIS', 'LONDRES', 'ROMA', 'VALENCIA', 'CANADA', 'EGIPTO'] },
+    { id: 'profesiones', icon: '👩‍🚒', name: 'Profesiones', words: ['MEDICO', 'BOMBERO', 'POLICIA', 'COCINERO', 'PROFESOR', 'ENFERMERA', 'PILOTO', 'ALBANIL', 'ABOGADO', 'CARTERO', 'DENTISTA', 'PINTOR', 'ARQUITECTO', 'VETERINARIO', 'PANADERO', 'ELECTRICISTA', 'GRANJERO', 'ACTOR'] },
+    { id: 'ciencia', icon: '🚀', name: 'Ciencia y espacio', words: ['PLANETA', 'COHETE', 'ASTRONAUTA', 'GALAXIA', 'LUNA', 'MARTE', 'JUPITER', 'SATURNO', 'COMETA', 'ATOMO', 'VOLCAN', 'GRAVEDAD', 'TELESCOPIO', 'MICROSCOPIO', 'ROBOT', 'CIENTIFICO', 'ORBITA', 'DINOSAURIO'] }
+];
+const HANG_WORDS = [].concat.apply([], HANG_CATS.map(c => c.words));
+function hangCat(id) { return HANG_CATS.find(c => c.id === id) || null; }
+function normLetters(str) { return String(str || '').toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Z]/g, ''); }
+// Escribir con el teclado (ordenador o móvil) mientras se juega al ahorcado en pantalla completa
+let hangTyping = null, hangFocusWanted = false;
+document.addEventListener('keydown', (e) => {
+    if (!hangTyping || e.ctrlKey || e.metaKey || e.altKey) return;
+    const t = e.target;
+    if (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
+    if (!e.key || e.key.length !== 1) return;
+    const l = normLetters(e.key);
+    if (l.length === 1) { e.preventDefault(); hangTyping(l); }
+});
 const HANG_MAX_ERRORS = 7;
 // Cada pregunta: [texto, correcta, mala1, mala2] (el orden se mezcla de forma fija según el número de pregunta)
 const QUIZ_BANK = [
@@ -5830,11 +5878,61 @@ function c4Render(container, board, canPlay, onCol) {
 }
 function hangErrors(word, letters) { let e = 0; String(letters || '').split('').forEach(l => { if (word.indexOf(l) === -1) e++; }); return e; }
 function hangSolved(word, letters) { return word.split('').every(ch => String(letters || '').indexOf(ch) !== -1); }
-function hangRender(container, word, letters, showWord, canGuess, onLetter) {
+function hangFigure(errs) {
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 120 140'); svg.setAttribute('class', 'hang-fig');
+    svg.setAttribute('role', 'img'); svg.setAttribute('aria-label', 'Fallos: ' + errs + ' de ' + HANG_MAX_ERRORS);
+    const add = (tag, attrs, cls) => {
+        const e = document.createElementNS(NS, tag);
+        Object.keys(attrs).forEach(k => e.setAttribute(k, attrs[k]));
+        e.setAttribute('class', cls || 'hf-body');
+        svg.appendChild(e);
+    };
+    // Horca (siempre se ve)
+    add('line', { x1: 10, y1: 132, x2: 80, y2: 132 }, 'hf-g');
+    add('line', { x1: 30, y1: 132, x2: 30, y2: 10 }, 'hf-g');
+    add('line', { x1: 30, y1: 10, x2: 82, y2: 10 }, 'hf-g');
+    add('line', { x1: 30, y1: 32, x2: 52, y2: 10 }, 'hf-g');
+    add('line', { x1: 80, y1: 10, x2: 80, y2: 26 }, 'hf-rope');
+    // Una pieza nueva por cada fallo
+    if (errs >= 1) add('circle', { cx: 80, cy: 38, r: 12, fill: 'none' });
+    if (errs >= 2) add('line', { x1: 80, y1: 50, x2: 80, y2: 92 });
+    if (errs >= 3) add('line', { x1: 80, y1: 60, x2: 63, y2: 80 });
+    if (errs >= 4) add('line', { x1: 80, y1: 60, x2: 97, y2: 80 });
+    if (errs >= 5) add('line', { x1: 80, y1: 92, x2: 65, y2: 120 });
+    if (errs >= 6) add('line', { x1: 80, y1: 92, x2: 95, y2: 120 });
+    if (errs >= 7) {
+        add('line', { x1: 73, y1: 33, x2: 78, y2: 38 }, 'hf-face'); add('line', { x1: 78, y1: 33, x2: 73, y2: 38 }, 'hf-face');
+        add('line', { x1: 82, y1: 33, x2: 87, y2: 38 }, 'hf-face'); add('line', { x1: 87, y1: 33, x2: 82, y2: 38 }, 'hf-face');
+        add('path', { d: 'M73 46 Q80 40 87 46', fill: 'none' }, 'hf-face');
+    }
+    return svg;
+}
+function hangRender(container, word, letters, showWord, canGuess, onLetter, opts) {
+    opts = opts || {};
     const errs = hangErrors(word, letters);
-    container.appendChild(mkEl('div', 'hang-lives', '❤️'.repeat(Math.max(0, HANG_MAX_ERRORS - errs)) + '🖤'.repeat(Math.min(HANG_MAX_ERRORS, errs))));
+    const cat = opts.catId ? hangCat(opts.catId) : null;
+    if (cat) container.appendChild(mkEl('div', 'hang-cat', 'Categoría: ' + cat.icon + ' ' + cat.name));
+    container.appendChild(hangFigure(Math.min(HANG_MAX_ERRORS, errs)));
     const shown = word.split('').map(ch => (String(letters || '').indexOf(ch) !== -1 || showWord) ? ch : '_').join(' ');
     container.appendChild(mkEl('div', 'hang-word', shown));
+    if (opts.typing) {
+        hangTyping = (L) => { if (canGuess && String(letters || '').indexOf(L) === -1) onLetter(L); };
+        if (canGuess) {
+            const row = mkEl('div', 'hang-type');
+            const inp = mkEl('input', 'hang-type-input');
+            inp.type = 'text'; inp.autocomplete = 'off'; inp.autocapitalize = 'characters'; inp.spellcheck = false;
+            inp.setAttribute('autocorrect', 'off'); inp.placeholder = '⌨️ Escribe una letra';
+            inp.addEventListener('input', () => {
+                const ls = normLetters(inp.value); inp.value = '';
+                if (ls.length) { hangFocusWanted = true; hangTyping(ls[ls.length - 1]); }
+            });
+            row.appendChild(inp);
+            container.appendChild(row);
+            if (hangFocusWanted) setTimeout(() => { try { inp.focus(); } catch (e) { } }, 0);
+        }
+    }
     const kb = mkEl('div', 'hang-kb');
     'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('').forEach(L => {
         const used = String(letters || '').indexOf(L) !== -1;
@@ -5853,7 +5951,7 @@ async function createGameExtra(kind, opts) {
     const me = auth.currentUser.uid, other = activeChatUser.uid;
     let game, text;
     if (kind === 'c4') { game = { kind: 'c4', board: '-'.repeat(C4_ROWS * C4_COLS), r: me, y: other, turn: me, status: 'playing', winner: '' }; text = '🎮 Cuatro en raya'; }
-    else if (kind === 'hang') { game = { kind: 'hang', setter: me, guesser: other, word: opts.word, letters: '', status: 'playing' }; text = '🎮 Ahorcado'; }
+    else if (kind === 'hang') { game = { kind: 'hang', setter: me, guesser: other, word: opts.word, cat: opts.cat || '', letters: '', status: 'playing' }; text = '🎮 Ahorcado'; }
     else if (kind === 'guess') { game = { kind: 'guess', setter: me, guesser: other, secret: opts.secret, guesses: [], status: 'playing' }; text = '🎮 Adivina el número'; }
     else { game = { kind: 'quiz', a: me, b: other, qs: quizPick(QUIZ_ROUNDS), ans: {}, status: 'playing' }; text = '🎮 Trivial'; }
     closeGameMenu();
@@ -5937,7 +6035,7 @@ function buildGameBoxExtra(box, msg) {
         const iGuess = me === g.guesser, iSet = me === g.setter;
         box.appendChild(mkEl('div', 'game-title', '🔤 Ahorcado'));
         box.appendChild(mkEl('div', 'game-players', iSet ? ('Tu palabra para ' + nameOfUid(g.guesser)) : (nameOfUid(g.setter) + ' ha pensado una palabra')));
-        hangRender(box, String(g.word || ''), g.letters, iSet || g.status !== 'playing', g.status === 'playing' && iGuess, (L) => playHang(msg.id, L));
+        hangRender(box, String(g.word || ''), g.letters, iSet || g.status !== 'playing', g.status === 'playing' && iGuess, (L) => playHang(msg.id, L), { catId: g.cat, typing: box.dataset.full === '1' });
         let status;
         if (g.status === 'playing') status = iGuess ? '👉 Elige una letra' : '⏳ ' + nameOfUid(g.guesser) + ' está adivinando…';
         else if (g.status === 'won') status = iGuess ? '🎉 ¡La adivinaste!' : '😅 ' + nameOfUid(g.guesser) + ' la adivinó';
@@ -6026,18 +6124,20 @@ let localGameCleanup = null;
 function closeLocalGame() {
     if (localGameCleanup) { try { localGameCleanup(); } catch (e) { } localGameCleanup = null; }
     const ov = document.getElementById('local-game');
+    hangTyping = null; hangFocusWanted = false;
     if (ov) ov.style.display = 'none';
 }
 function openLocalGame(kind) {
     let ov = document.getElementById('local-game');
     if (!ov) {
         ov = mkEl('div'); ov.id = 'local-game';
-        ov.innerHTML = '<div class="local-game-card"><div class="local-game-head"><h3 id="local-game-title"></h3><button type="button" id="local-game-close" title="Cerrar">✕</button></div><div id="local-game-body"></div></div>';
+        ov.innerHTML = '<div class="local-game-card"><div class="local-game-head"><h3 id="local-game-title"></h3><button type="button" id="local-game-close" title="Cerrar">✕</button></div><div id="local-game-body" class="fs-body"></div></div>';
         document.body.appendChild(ov);
         ov.querySelector('#local-game-close').addEventListener('click', closeLocalGame);
         ov.addEventListener('click', (e) => { if (e.target === ov) closeLocalGame(); });
     }
     if (localGameCleanup) { try { localGameCleanup(); } catch (e) { } localGameCleanup = null; }
+    hangTyping = null; hangFocusWanted = false;
     const info = gameInfo(kind);
     ov.querySelector('#local-game-title').textContent = info.icon + ' ' + info.name + ' · contra la IA';
     const body = ov.querySelector('#local-game-body');
@@ -6159,24 +6259,45 @@ function localRps(body, later) {
     draw();
 }
 function localHang(body) {
-    let word, letters, over;
-    function start() { word = HANG_WORDS[Math.floor(Math.random() * HANG_WORDS.length)]; letters = ''; over = false; draw(); }
+    let cat = null, word = '', letters = '', over = false, picking = false;
+    function nextWord() { word = cat.words[Math.floor(Math.random() * cat.words.length)]; letters = ''; over = false; }
+    function guess(L) {
+        if (over || !cat || letters.indexOf(L) !== -1) return;
+        letters += L;
+        if (hangSolved(word, letters)) { over = true; draw(); fireConfetti(); return; }
+        if (hangErrors(word, letters) >= HANG_MAX_ERRORS) over = true;
+        draw();
+    }
     function draw() {
         body.innerHTML = '';
+        hangTyping = null;
+        const top = mkEl('div', 'hang-top');
+        const cb = mkEl('button', 'hang-cat-btn', '📂 Categorías'); cb.type = 'button';
+        cb.addEventListener('click', () => { picking = !picking; draw(); });
+        top.appendChild(cb);
+        if (cat) top.appendChild(mkEl('span', 'hang-cat-now', cat.icon + ' ' + cat.name));
+        body.appendChild(top);
+        if (picking) {
+            const grid = mkEl('div', 'hang-cat-grid');
+            HANG_CATS.forEach(c => {
+                const o = mkEl('button', 'hang-cat-opt' + (cat && cat.id === c.id ? ' selected' : ''), c.icon + ' ' + c.name);
+                o.type = 'button'; o.dataset.cat = c.id;
+                o.addEventListener('click', () => { cat = c; picking = false; nextWord(); draw(); });
+                grid.appendChild(o);
+            });
+            body.appendChild(grid);
+            return;
+        }
+        if (!cat) { body.appendChild(mkEl('div', 'hang-need', '¡Selecciona categoría!')); return; }
         body.appendChild(mkEl('div', 'game-players', 'La IA ha pensado una palabra de ' + word.length + ' letras'));
-        hangRender(body, word, letters, over, !over, (L) => {
-            letters += L;
-            if (hangSolved(word, letters)) { over = true; draw(); fireConfetti(); return; }
-            if (hangErrors(word, letters) >= HANG_MAX_ERRORS) over = true;
-            draw();
-        });
+        hangRender(body, word, letters, over, !over, guess, { typing: true });
         if (over) {
             const won = hangSolved(word, letters);
             body.appendChild(mkEl('div', 'game-status', won ? '🎉 ¡La adivinaste!' : '😅 Perdiste: era ' + word));
-            body.appendChild(playAgainBtn(start));
-        } else body.appendChild(mkEl('div', 'game-status', '👉 Elige una letra'));
+            body.appendChild(playAgainBtn(() => { nextWord(); draw(); }));
+        } else body.appendChild(mkEl('div', 'game-status', '👉 Elige o escribe una letra'));
     }
-    start();
+    draw();
 }
 function localGuess(body) {
     let secret, tries, msg, over;
@@ -6261,3 +6382,39 @@ function localQuiz(body) {
     if (close) close.addEventListener('click', closeGameMenu);
     if (gameModal) gameModal.addEventListener('click', (e) => { if (e.target === gameModal) closeGameMenu(); });
 })();
+
+
+// ───── v3.4.25: partidas del chat en pantalla completa ─────
+let gameFullId = null;
+function closeGameFull() {
+    gameFullId = null; hangTyping = null; hangFocusWanted = false;
+    const ov = document.getElementById('game-full');
+    if (ov) ov.style.display = 'none';
+}
+function renderGameFull() {
+    const ov = document.getElementById('game-full');
+    if (!ov || !gameFullId) return;
+    const m = allMessages.find(x => x.id === gameFullId);
+    if (!m || !m.game || !auth.currentUser) { closeGameFull(); return; }
+    const info = gameInfo(m.game.kind);
+    ov.querySelector('#game-full-title').textContent = info.icon + ' ' + info.name;
+    const body = ov.querySelector('#game-full-body');
+    body.innerHTML = '';
+    hangTyping = null;
+    const box = mkEl('div'); box.dataset.full = '1';
+    body.appendChild(box);
+    buildGameBox(box, m);
+}
+function openGameFull(msgId) {
+    let ov = document.getElementById('game-full');
+    if (!ov) {
+        ov = mkEl('div'); ov.id = 'game-full';
+        ov.innerHTML = '<div class="local-game-card"><div class="local-game-head"><h3 id="game-full-title"></h3><button type="button" id="game-full-close" title="Cerrar">✕</button></div><div id="game-full-body" class="fs-body"></div></div>';
+        document.body.appendChild(ov);
+        ov.querySelector('#game-full-close').addEventListener('click', closeGameFull);
+    }
+    gameFullId = msgId; hangFocusWanted = false;
+    ov.style.display = 'flex';
+    renderGameFull();
+}
+function refreshGameFull() { if (gameFullId) renderGameFull(); }
