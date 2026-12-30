@@ -3572,3 +3572,81 @@ html[data-chatbg="xmas"] .chat-messages { background-image: url("data:image/svg+
 .hang-cat-opt.selected { border-color: var(--primary); background: var(--primary); color: #fff; }
 .game-choices .hang-cat-grid { max-width: none; }
 .game-choices .hang-cat-opt { padding: 9px 6px; font-size: 13px; }
+
+/* ───── v3.4.26: dibujar, memoria, sopa de letras, preguntas, insignias, destacados ───── */
+#game-modal .modal-body { overflow-y: auto; max-height: 75vh; }
+#draw-pad { position: fixed; inset: 0; z-index: 100005; display: none; align-items: stretch; justify-content: stretch; background: var(--bg-panel); }
+#draw-pad .local-game-card { width: 100%; height: 100vh; height: 100dvh; max-height: none; border-radius: 0; box-shadow: none; display: flex; flex-direction: column; overflow: hidden; }
+#draw-pad .local-game-head { border-radius: 0; }
+#draw-pad-body, #draw-pad-body .game-players { color: var(--text-primary); }
+.draw-canvas, .draw-view { background: #fff; border: 2px solid var(--border-color); border-radius: 12px; touch-action: none; display: block; max-width: 100%; height: auto; }
+.draw-canvas { width: min(96vw, calc((100dvh - 330px) * 1.3333), 640px); aspect-ratio: 4 / 3; cursor: crosshair; }
+.draw-view { width: 240px; aspect-ratio: 4 / 3; }
+.fs-body .draw-view { width: min(94vw, calc((100dvh - 300px) * 1.3333), 640px); }
+.draw-colors, .draw-widths, .draw-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; align-items: center; }
+.draw-color { width: 34px; height: 34px; border-radius: 50%; border: 2px solid var(--border-color); cursor: pointer; font-size: 16px; padding: 0; }
+.draw-color.sel, .draw-width.sel { outline: 3px solid var(--primary); outline-offset: 2px; }
+.draw-width { width: 42px; height: 42px; border-radius: 10px; border: 1px solid var(--border-color); background: var(--bg-color); display: flex; align-items: center; justify-content: center; cursor: pointer; }
+.draw-dot { display: block; border-radius: 50%; background: var(--text-primary); }
+.draw-act { border: 1px solid var(--border-color); background: var(--bg-color); color: var(--text-primary); border-radius: 10px; padding: 10px 14px; font-size: 14px; font-weight: 600; cursor: pointer; font-family: inherit; }
+.draw-send { width: min(90vw, 360px); }
+.draw-hint { font-size: 14px; font-weight: 700; letter-spacing: 1px; }
+.draw-guess-input { width: min(60vw, 220px) !important; padding: 12px; border-radius: 10px; border: 2px solid var(--primary); background: var(--input-bg); color: var(--text-primary); font-size: 18px; text-align: center; }
+/* Memoria */
+.mem-grid { display: grid; grid-template-columns: repeat(4, 52px); gap: 6px; }
+.mem-card { width: 52px; height: 52px; border: none; border-radius: 10px; background: rgba(255, 255, 255, 0.92); font-size: 26px; cursor: pointer; padding: 0; }
+.mem-card:disabled { cursor: default; }
+.mem-card.up { background: #fff; }
+.mem-card.m-a { box-shadow: inset 0 0 0 3px #3b82f6; }
+.mem-card.m-b { box-shadow: inset 0 0 0 3px #f97316; }
+#local-game-body .mem-card, #game-full-body .mem-card { background: var(--bg-color); border: 1px solid var(--border-color); }
+#local-game-body .mem-card.up, #game-full-body .mem-card.up { background: #fff; }
+.fs-body .mem-grid { grid-template-columns: repeat(4, min(20vw, 14vh, 100px)); gap: 10px; }
+.fs-body .mem-card { width: min(20vw, 14vh, 100px); height: min(20vw, 14vh, 100px); font-size: min(10vw, 7vh, 50px); }
+/* Sopa de letras */
+.ws-grid { display: grid; grid-template-columns: repeat(10, 22px); gap: 2px; }
+.ws-cell { width: 22px; height: 22px; border: none; border-radius: 5px; background: rgba(255, 255, 255, 0.92); color: #1e293b; font-size: 12px; font-weight: 700; padding: 0; cursor: pointer; font-family: inherit; }
+.ws-cell.sel { background: #fde047; outline: 2px solid #ca8a04; }
+.ws-cell.f-me { background: #86efac; }
+.ws-cell.f-other { background: #fdba74; }
+.ws-words { display: flex; flex-wrap: wrap; gap: 4px 8px; justify-content: center; max-width: 250px; font-size: 11px; font-weight: 700; }
+.ws-word.f-me { color: #16a34a; text-decoration: line-through; }
+.ws-word.f-other { color: #ea580c; text-decoration: line-through; }
+#local-game-body .ws-cell, #game-full-body .ws-cell { background: var(--bg-color); color: var(--text-primary); border: 1px solid var(--border-color); }
+#local-game-body .ws-cell.sel, #game-full-body .ws-cell.sel { background: #fde047; color: #1e293b; }
+#local-game-body .ws-cell.f-me, #game-full-body .ws-cell.f-me { background: #86efac; color: #1e293b; }
+#local-game-body .ws-cell.f-other, #game-full-body .ws-cell.f-other { background: #fdba74; color: #1e293b; }
+.fs-body .ws-grid { grid-template-columns: repeat(10, min(8.6vw, 5.6vh, 46px)); gap: 3px; }
+.fs-body .ws-cell { width: min(8.6vw, 5.6vh, 46px); height: min(8.6vw, 5.6vh, 46px); font-size: min(4.4vw, 3vh, 22px); }
+.fs-body .ws-words { max-width: min(94vw, 520px); font-size: 14px; }
+/* ¿Qué prefieres? / Sí-no-tal vez-nunca */
+.duo-rows { display: flex; flex-direction: column; gap: 6px; width: 100%; text-align: left; }
+.duo-row { padding: 6px 8px; border-radius: 8px; background: rgba(255, 255, 255, 0.18); font-size: 12px; }
+.duo-row.same { box-shadow: inset 3px 0 0 #22c55e; }
+.duo-row.diff { box-shadow: inset 3px 0 0 #ef4444; }
+.duo-q { font-weight: 700; overflow-wrap: anywhere; }
+.duo-a { opacity: 0.95; overflow-wrap: anywhere; }
+.fs-body .duo-rows { max-width: 560px; }
+.fs-body .duo-row { font-size: 15px; padding: 10px 12px; background: var(--bg-color); color: var(--text-primary); }
+/* Insignias */
+.badge-summary { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-bottom: 12px; }
+.badge-sum-item { background: var(--bg-color); border: 1px solid var(--border-color); border-radius: 999px; padding: 6px 12px; font-size: 13px; font-weight: 700; color: var(--text-primary); }
+.badge-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.badge-card { text-align: center; padding: 10px 6px; border-radius: 12px; border: 2px solid var(--border-color); background: var(--bg-color); color: var(--text-primary); }
+.badge-card.earned { border-color: #facc15; background: rgba(250, 204, 21, 0.12); }
+.badge-card.locked { opacity: 0.45; filter: grayscale(1); }
+.badge-icon { font-size: 30px; }
+.badge-name { font-size: 12px; font-weight: 700; margin-top: 4px; }
+.badge-need { font-size: 10.5px; color: var(--text-secondary); margin-top: 2px; }
+.extras-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.extras-row .btn-secondary, #btn-install-app { padding: 9px 12px; border-radius: 10px; font-size: 13px; cursor: pointer; }
+/* Destacados */
+.message.is-starred::before { content: '⭐'; position: absolute; top: -8px; right: -6px; font-size: 13px; }
+.message.is-starred { position: relative; }
+.message.flash-star { animation: flashStar 1.6s ease; }
+@keyframes flashStar { 0%, 60% { box-shadow: 0 0 0 4px #facc15; } 100% { box-shadow: 0 0 0 0 transparent; } }
+.starred-item { position: relative; padding: 10px 34px 10px 12px; border: 1px solid var(--border-color); border-radius: 10px; margin-bottom: 8px; cursor: pointer; background: var(--bg-color); color: var(--text-primary); }
+.starred-head { font-size: 11px; color: var(--text-secondary); margin-bottom: 3px; }
+.starred-text { font-size: 14px; overflow-wrap: anywhere; }
+.starred-remove { position: absolute; top: 6px; right: 6px; border: none; background: transparent; color: var(--text-secondary); font-size: 14px; cursor: pointer; }
+.starred-empty { text-align: center; color: var(--text-secondary); font-size: 14px; padding: 16px 6px; }

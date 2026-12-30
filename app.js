@@ -20,7 +20,7 @@ try {
             new firebase.appCheck.ReCaptchaV3Provider('6LdyqYMsAAAAAPjGQD-PSjuIjarpCBXO-E-sw9sW'),
             true
         );
-        console.log("ChatSEK v3.4.25 - App Check activado.");
+        console.log("ChatSEK v3.4.26 - App Check activado.");
     }
 } catch (e) {
     console.error("App Check error:", e.message);
@@ -897,6 +897,7 @@ async function handleUserLogin(user) {
     setupUsersListener();
     setupMessagesListener();
     showChatScreen();
+    touchStreak();
     startIdleMonitoring();
     requestNotificationPermission();
     presenceHeartbeat(); // el latido periódico (más abajo) mantiene el "en línea" mientras se ve el chat
@@ -2203,6 +2204,7 @@ function renderMessages() {
         const isMine = msg.senderId === auth.currentUser.uid;
         el.className = `message ${isMine ? 'sent' : 'received'}`;
         el.dataset.id = msg.id;
+        if (isStarredMsg(msg.id)) el.classList.add('is-starred');
 
         // Is message deleted?
         if (msg.isDeleted) {
@@ -3147,6 +3149,12 @@ function showReactionPicker(el, msg) {
         rp.className = 'picker-action'; rp.textContent = '↩️'; rp.title = 'Responder';
         rp.addEventListener('click', (e) => { e.stopPropagation(); closeReactionPickers(); startReplyTo(msg); });
         picker.appendChild(rp);
+        if (msg.type === 'text' && !msg.sticker) {
+            const sp = document.createElement('span');
+            sp.className = 'picker-action'; sp.textContent = isStarredMsg(msg.id) ? '🌟' : '⭐'; sp.title = isStarredMsg(msg.id) ? 'Quitar de destacados' : 'Destacar';
+            sp.addEventListener('click', (e) => { e.stopPropagation(); closeReactionPickers(); toggleStar(msg); });
+            picker.appendChild(sp);
+        }
         if (msg.type === 'text') {
             const fp = document.createElement('span');
             fp.className = 'picker-action'; fp.textContent = '➡️'; fp.title = 'Reenviar';
@@ -5244,6 +5252,7 @@ async function createGame(kind, opts) {
         text = '🎮 Piedra, papel o tijera';
     }
     if (gameModal) gameModal.classList.remove('active');
+    recordPlayed(kind);
     await sendMessage(text, 'game', false, { game: game });
 }
 async function playTtt(msgId, idx) {
@@ -5256,7 +5265,7 @@ async function playTtt(msgId, idx) {
     const next = Object.assign({}, g, { board: board, turn: g.turn === g.x ? g.o : g.x });
     if (tttWinner(board)) { next.status = 'won'; next.winner = me; }
     else if (board.indexOf('-') === -1) { next.status = 'draw'; next.winner = ''; }
-    try { await db.collection('messages').doc(msgId).update({ game: next }); }
+    try { await db.collection('messages').doc(msgId).update({ game: next }); recordPlayed(next && next.kind); }
     catch (e) { console.error('Error en el juego:', e); showToast('No se pudo jugar. Inténtalo otra vez.', 3000); }
 }
 async function playRps(msgId, choice) {
@@ -5282,7 +5291,7 @@ async function gameRematch(msg) {
 function trackGameResult(msg, state, winnerUid) {
     const prev = gameStatusSeen.get(msg.id);
     gameStatusSeen.set(msg.id, state);
-    if (prev === 'playing' && state === 'finished' && winnerUid && auth.currentUser && winnerUid === auth.currentUser.uid) fireConfetti();
+    if (prev === 'playing' && state === 'finished' && winnerUid && auth.currentUser && winnerUid === auth.currentUser.uid) { fireConfetti(); recordWin(msg.game && msg.game.kind); }
 }
 function buildGameBox(box, msg) {
     buildGameBoxInner(box, msg);
@@ -5580,6 +5589,7 @@ function renderGameMenu() {
     const title = gameModal.querySelector('.modal-header h2');
     if (!body || !title) return;
     body.innerHTML = '';
+    if (gameMenu.step === 'setup' && gameMenu.kind === 'draw') { renderDrawSetup(body, title); return; }
     if (gameMenu.step === 'list') {
         title.textContent = '🎮 ¿A qué jugamos?';
         const box = mkEl('div', 'game-choices');
@@ -5602,18 +5612,20 @@ function renderGameMenu() {
             s.appendChild(mkEl('span', 'gc-icon', '💬'));
             s.appendChild(document.createTextNode(' Enviar a ' + getDisplayName(activeChatUser)));
             s.addEventListener('click', () => {
-                if (gameMenu.kind === 'hang' || gameMenu.kind === 'guess') { gameMenu.step = 'setup'; gameMenu.error = ''; renderGameMenu(); }
+                if (gameMenu.kind === 'hang' || gameMenu.kind === 'guess' || gameMenu.kind === 'draw') { gameMenu.step = 'setup'; gameMenu.error = ''; renderGameMenu(); }
                 else { createGame(gameMenu.kind); }
             });
             box.appendChild(s);
         } else {
-            box.appendChild(mkEl('div', 'game-mode-note', 'En este chat solo se puede jugar contra la IA (para jugar con un amigo, abre su chat privado).'));
+            box.appendChild(mkEl('div', 'game-mode-note', info.noAi ? 'Este juego es para jugar con un amigo: abre su chat privado.' : 'En este chat solo se puede jugar contra la IA (para jugar con un amigo, abre su chat privado).'));
         }
-        const ai = mkEl('button', 'game-choice game-mode-ai'); ai.type = 'button';
-        ai.appendChild(mkEl('span', 'gc-icon', '🤖'));
-        ai.appendChild(document.createTextNode(' Jugar contra la IA'));
-        ai.addEventListener('click', () => { closeGameMenu(); openLocalGame(gameMenu.kind); });
-        box.appendChild(ai);
+        if (!info.noAi) {
+            const ai = mkEl('button', 'game-choice game-mode-ai'); ai.type = 'button';
+            ai.appendChild(mkEl('span', 'gc-icon', '🤖'));
+            ai.appendChild(document.createTextNode(' Jugar contra la IA'));
+            ai.addEventListener('click', () => { closeGameMenu(); openLocalGame(gameMenu.kind); });
+            box.appendChild(ai);
+        }
     } else if (gameMenu.step === 'setup') {
         const isHang = gameMenu.kind === 'hang';
         box.appendChild(mkEl('div', 'game-mode-note', isHang
@@ -5647,7 +5659,7 @@ function renderGameMenu() {
     body.appendChild(box);
 }
 function openGameMenu(kind) {
-    gameMenu.step = kind ? 'mode' : 'list'; gameMenu.kind = kind || null; gameMenu.error = ''; gameMenu.cat = ''; gameMenu.word = '';
+    gameMenu.step = kind ? 'mode' : 'list'; gameMenu.kind = kind || null; gameMenu.error = ''; gameMenu.cat = ''; gameMenu.word = ''; gameMenu.drawChoices = null;
     renderGameMenu();
     if (gameModal) gameModal.classList.add('active');
 }
@@ -5949,6 +5961,8 @@ function guessHint(n, secret) { return n === secret ? '✅' : (n < secret ? '⬆
 async function createGameExtra(kind, opts) {
     if (!canSendGame() || !auth.currentUser) return;
     const me = auth.currentUser.uid, other = activeChatUser.uid;
+    const g426 = makeGame426(kind, opts, me, other);
+    if (g426) { closeGameMenu(); recordPlayed(kind); await sendMessage(g426.text, 'game', false, { game: g426.game }); return; }
     let game, text;
     if (kind === 'c4') { game = { kind: 'c4', board: '-'.repeat(C4_ROWS * C4_COLS), r: me, y: other, turn: me, status: 'playing', winner: '' }; text = '🎮 Cuatro en raya'; }
     else if (kind === 'hang') { game = { kind: 'hang', setter: me, guesser: other, word: opts.word, cat: opts.cat || '', letters: '', status: 'playing' }; text = '🎮 Ahorcado'; }
@@ -5958,7 +5972,7 @@ async function createGameExtra(kind, opts) {
     await sendMessage(text, 'game', false, { game: game });
 }
 async function updateGame(msgId, next) {
-    try { await db.collection('messages').doc(msgId).update({ game: next }); }
+    try { await db.collection('messages').doc(msgId).update({ game: next }); recordPlayed(next && next.kind); }
     catch (e) { console.error('Error en el juego:', e); showToast('No se pudo jugar. Inténtalo otra vez.', 3000); }
 }
 function findGameMsg(msgId, kind) {
@@ -6006,6 +6020,7 @@ async function playQuiz(msgId, opt) {
 }
 function gameRematchExtra(msg) {
     const g = msg.game;
+    if (G426_KINDS.includes(g.kind)) return gameRematch426(msg);
     if (g.kind === 'c4') return sendMessage('🎮 Cuatro en raya', 'game', false, { game: { kind: 'c4', board: '-'.repeat(C4_ROWS * C4_COLS), r: g.y, y: g.r, turn: g.y, status: 'playing', winner: '' } });
     if (g.kind === 'quiz') return sendMessage('🎮 Trivial', 'game', false, { game: { kind: 'quiz', a: g.b, b: g.a, qs: quizPick(QUIZ_ROUNDS), ans: {}, status: 'playing' } });
     openGameMenu(g.kind); // ahorcado y adivina: quien pulsa piensa la palabra/número
@@ -6018,6 +6033,7 @@ function rematchBtn(msg, label) {
 }
 function buildGameBoxExtra(box, msg) {
     const g = msg.game, me = auth.currentUser.uid;
+    if (G426_KINDS.includes(g.kind)) { buildGameBox426(box, msg); return; }
     if (g.kind === 'c4') {
         box.appendChild(mkEl('div', 'game-title', '🔴🟡 Cuatro en raya'));
         box.appendChild(mkEl('div', 'game-players', nameOfUid(g.r) + ' = 🔴  ·  ' + nameOfUid(g.y) + ' = 🟡'));
@@ -6146,7 +6162,8 @@ function openLocalGame(kind) {
     const timers = [];
     localGameCleanup = () => timers.forEach(clearTimeout);
     const later = (fn, ms) => { const t = setTimeout(fn, ms); timers.push(t); };
-    const runners = { ttt: localTtt, c4: localC4, rps: localRps, hang: localHang, guess: localGuess, quiz: localQuiz };
+    const runners = { ttt: localTtt, c4: localC4, rps: localRps, hang: localHang, guess: localGuess, quiz: localQuiz, mem: localMem, ws: localWs, wyr: localDuo('wyr'), snt: localDuo('snt') };
+    recordPlayed(kind);
     (runners[kind] || localTtt)(body, later);
 }
 function levelSelect(onChange) {
@@ -6181,7 +6198,7 @@ function localTtt(body, later) {
     }
     function finish() {
         const w = tttWinner(board);
-        if (w === 'x') { over = true; draw('🎉 ¡Ganaste!'); fireConfetti(); return true; }
+        if (w === 'x') { over = true; draw('🎉 ¡Ganaste!'); localWin('ttt'); return true; }
         if (w === 'o') { over = true; draw('😅 Ganó la IA'); return true; }
         if (board.indexOf('-') === -1) { over = true; draw('🤝 Empate'); return true; }
         return false;
@@ -6215,7 +6232,7 @@ function localC4(body, later) {
     }
     function finish() {
         const w = c4Winner(board);
-        if (w === 'r') { over = true; draw('🎉 ¡Ganaste!'); fireConfetti(); return true; }
+        if (w === 'r') { over = true; draw('🎉 ¡Ganaste!'); localWin('c4'); return true; }
         if (w === 'y') { over = true; draw('😅 Ganó la IA'); return true; }
         if (c4Full(board)) { over = true; draw('🤝 Empate'); return true; }
         return false;
@@ -6264,7 +6281,7 @@ function localHang(body) {
     function guess(L) {
         if (over || !cat || letters.indexOf(L) !== -1) return;
         letters += L;
-        if (hangSolved(word, letters)) { over = true; draw(); fireConfetti(); return; }
+        if (hangSolved(word, letters)) { over = true; draw(); localWin('hang'); return; }
         if (hangErrors(word, letters) >= HANG_MAX_ERRORS) over = true;
         draw();
     }
@@ -6327,7 +6344,7 @@ function localGuess(body) {
                     msg = '🎉 ¡Lo adivinaste en ' + tries.length + (tries.length === 1 ? ' intento!' : ' intentos!');
                     if (!b || tries.length < b) { try { localStorage.setItem(BEST_KEY, String(tries.length)); } catch (e) { } msg += ' ¡Nuevo récord!'; }
                     else msg += ' (tu récord: ' + b + ')';
-                    draw(); fireConfetti(); return;
+                    draw(); localWin('guess'); return;
                 }
                 msg = n < secret ? '⬆️ Más alto' : '⬇️ Más bajo';
                 draw();
@@ -6350,7 +6367,7 @@ function localQuiz(body) {
         if (i >= qs.length) {
             body.appendChild(mkEl('div', 'rps-icon local-score', score + '/' + qs.length));
             body.appendChild(mkEl('div', 'game-status', score === qs.length ? '🏆 ¡Perfecto!' : score >= 3 ? '🎉 ¡Muy bien!' : '💪 ¡Sigue practicando!'));
-            if (score >= 4) fireConfetti();
+            if (score >= 4) localWin('quiz');
             body.appendChild(playAgainBtn(start));
             return;
         }
@@ -6418,3 +6435,835 @@ function openGameFull(msgId) {
     renderGameFull();
 }
 function refreshGameFull() { if (gameFullId) renderGameFull(); }
+
+
+// ═══════════════════════════════════════════════════════════════════════
+// v3.4.26: juegos nuevos (dibujar, memoria, sopa de letras, ¿qué prefieres?,
+// sí/no/tal vez/nunca), insignias y rachas, mensajes destacados e instalar app
+// ═══════════════════════════════════════════════════════════════════════
+GAME_LIST.push(
+    { kind: 'draw', icon: '🎨', name: 'Dibujar y adivinar', noAi: true },
+    { kind: 'mem', icon: '🃏', name: 'Memoria (parejas)' },
+    { kind: 'ws', icon: '🔎', name: 'Sopa de letras' },
+    { kind: 'wyr', icon: '🤔', name: '¿Qué prefieres?' },
+    { kind: 'snt', icon: '🎭', name: 'Sí, no, tal vez o nunca' }
+);
+const G426_KINDS = ['draw', 'mem', 'ws', 'wyr', 'snt'];
+G426_KINDS.forEach(k => GAME_NEW_KINDS.push(k));
+
+function mulberry32(a) {
+    return function () {
+        a |= 0; a = a + 0x6D2B79F5 | 0;
+        let t = Math.imul(a ^ a >>> 15, 1 | a);
+        t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+        return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+}
+function shuffled(arr, rnd) {
+    const a = arr.slice(); const r = rnd || Math.random;
+    for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(r() * (i + 1)); const t = a[i]; a[i] = a[j]; a[j] = t; }
+    return a;
+}
+function pickN(n, count) { return shuffled(Array.from({ length: n }, (_, i) => i)).slice(0, count); }
+
+// ───── Insignias y rachas ─────
+const BADGES = [
+    { id: 'w1', icon: '🥉', name: 'Primera victoria', need: 'Gana 1 partida', test: s => (s.wins || 0) >= 1 },
+    { id: 'w5', icon: '🏅', name: '5 victorias', need: 'Gana 5 partidas', test: s => (s.wins || 0) >= 5 },
+    { id: 'w25', icon: '🥈', name: '25 victorias', need: 'Gana 25 partidas', test: s => (s.wins || 0) >= 25 },
+    { id: 'w100', icon: '🥇', name: '100 victorias', need: 'Gana 100 partidas', test: s => (s.wins || 0) >= 100 },
+    { id: 's3', icon: '🔥', name: 'Racha de 3 días', need: 'Entra 3 días seguidos', test: s => ((s.streak && s.streak.best) || 0) >= 3 },
+    { id: 's7', icon: '⚡', name: 'Racha de 7 días', need: 'Entra 7 días seguidos', test: s => ((s.streak && s.streak.best) || 0) >= 7 },
+    { id: 's30', icon: '🌟', name: 'Racha de 30 días', need: 'Entra 30 días seguidos', test: s => ((s.streak && s.streak.best) || 0) >= 30 },
+    { id: 'p3', icon: '🎮', name: 'Curioso', need: 'Prueba 3 juegos distintos', test: s => Object.keys(s.played || {}).length >= 3 },
+    { id: 'pall', icon: '🧩', name: 'Campeón de juegos', need: 'Prueba todos los juegos', test: s => Object.keys(s.played || {}).length >= GAME_LIST.length }
+];
+function earnedBadgeIds(st) { return BADGES.filter(b => b.test(st || {})).map(b => b.id); }
+function currentStreak(st) {
+    const s = (st && st.streak) || {};
+    if (!s.last) return 0;
+    const y = new Date(); y.setDate(y.getDate() - 1);
+    return (s.last === dateKey() || s.last === dateKey(y)) ? (s.count || 0) : 0;
+}
+function announceNewBadges(before, after) {
+    const had = new Set(earnedBadgeIds(before));
+    earnedBadgeIds(after).forEach(id => {
+        if (!had.has(id)) { const b = BADGES.find(x => x.id === id); showToast('🏅 ¡Insignia nueva! ' + b.icon + ' ' + b.name, 5000); }
+    });
+}
+async function recordWin(kind) {
+    if (!auth.currentUser || !currentUserData) return;
+    try {
+        const before = JSON.parse(JSON.stringify(currentUserData.stats || {}));
+        const st = currentUserData.stats = currentUserData.stats || {};
+        st.wins = (st.wins || 0) + 1;
+        st.played = st.played || {};
+        if (kind) st.played[kind] = true;
+        announceNewBadges(before, st);
+        const upd = { 'stats.wins': firebase.firestore.FieldValue.increment(1) };
+        if (kind) upd['stats.played.' + kind] = true;
+        await db.collection('users').doc(auth.currentUser.uid).update(upd);
+    } catch (e) { console.warn('No se pudo guardar la victoria:', e.message); }
+}
+async function recordPlayed(kind) {
+    if (!kind || !auth.currentUser || !currentUserData) return;
+    const st = currentUserData.stats || {};
+    if (st.played && st.played[kind]) return;
+    try {
+        const before = JSON.parse(JSON.stringify(st));
+        currentUserData.stats = Object.assign({}, st, { played: Object.assign({}, st.played || {}, { [kind]: true }) });
+        announceNewBadges(before, currentUserData.stats);
+        await db.collection('users').doc(auth.currentUser.uid).update({ ['stats.played.' + kind]: true });
+    } catch (e) { console.warn('No se pudo guardar el juego probado:', e.message); }
+}
+function localWin(kind) { fireConfetti(); recordWin(kind); }
+async function touchStreak() {
+    try {
+        if (!auth.currentUser || !currentUserData) return;
+        const st = currentUserData.stats || {};
+        const s = st.streak || {};
+        const today = dateKey();
+        if (s.last === today) return;
+        const y = new Date(); y.setDate(y.getDate() - 1);
+        const count = s.last === dateKey(y) ? (s.count || 0) + 1 : 1;
+        const best = Math.max(s.best || 0, count);
+        const before = JSON.parse(JSON.stringify(st));
+        const streak = { last: today, count: count, best: best };
+        currentUserData.stats = Object.assign({}, st, { streak: streak });
+        announceNewBadges(before, currentUserData.stats);
+        await db.collection('users').doc(auth.currentUser.uid).update({ 'stats.streak': streak });
+    } catch (e) { console.warn('No se pudo guardar la racha:', e.message); }
+}
+function closeBadgesModal() { const m = document.getElementById('badges-modal'); if (m) m.classList.remove('active'); }
+function openBadges(user) {
+    if (!user) return;
+    let m = document.getElementById('badges-modal');
+    if (!m) {
+        m = mkEl('div', 'modal'); m.id = 'badges-modal';
+        m.innerHTML = '<div class="modal-content" style="max-width:420px; height:auto; max-height:90vh;"><div class="modal-header"><h2 id="badges-title"></h2><i class="fas fa-times" id="close-badges-modal"></i></div><div class="modal-body" id="badges-body"></div></div>';
+        document.body.appendChild(m);
+        m.querySelector('#close-badges-modal').addEventListener('click', closeBadgesModal);
+        m.addEventListener('click', (e) => { if (e.target === m) closeBadgesModal(); });
+    }
+    const st = user.stats || {};
+    const isMe = currentUserData && user.uid === currentUserData.uid;
+    m.querySelector('#badges-title').textContent = '🏅 Insignias de ' + (isMe ? 'ti' : getDisplayName(user));
+    const body = m.querySelector('#badges-body');
+    body.innerHTML = '';
+    const sum = mkEl('div', 'badge-summary');
+    sum.appendChild(mkEl('div', 'badge-sum-item', '🏆 ' + (st.wins || 0) + ' victorias'));
+    sum.appendChild(mkEl('div', 'badge-sum-item', '🔥 Racha: ' + currentStreak(st) + (currentStreak(st) === 1 ? ' día' : ' días')));
+    sum.appendChild(mkEl('div', 'badge-sum-item', '⭐ Mejor racha: ' + ((st.streak && st.streak.best) || 0)));
+    body.appendChild(sum);
+    const grid = mkEl('div', 'badge-grid');
+    BADGES.forEach(b => {
+        const got = b.test(st);
+        const c = mkEl('div', 'badge-card' + (got ? ' earned' : ' locked'));
+        c.dataset.badge = b.id;
+        c.appendChild(mkEl('div', 'badge-icon', b.icon));
+        c.appendChild(mkEl('div', 'badge-name', b.name));
+        c.appendChild(mkEl('div', 'badge-need', got ? '¡Conseguida!' : b.need));
+        grid.appendChild(c);
+    });
+    body.appendChild(grid);
+    m.classList.add('active');
+}
+
+// ───── Mensajes destacados ⭐ ─────
+function starredMap() { return (currentUserData && currentUserData.starred) || {}; }
+function isStarredMsg(id) { return !!starredMap()[id]; }
+function msgChatKey(msg) {
+    if (msg.groupId) return msg.groupId;
+    const me = auth.currentUser.uid;
+    return msg.senderId === me ? msg.receiverId : msg.senderId;
+}
+async function toggleStar(msg) {
+    if (!auth.currentUser || !currentUserData || !msg) return;
+    const map = Object.assign({}, starredMap());
+    const ref = db.collection('users').doc(auth.currentUser.uid);
+    try {
+        if (map[msg.id]) {
+            delete map[msg.id];
+            currentUserData.starred = map;
+            renderMessages();
+            await ref.update({ ['starred.' + msg.id]: firebase.firestore.FieldValue.delete() });
+            showToast('Ya no está destacado', 2000);
+        } else {
+            if (Object.keys(map).length >= 60) { showToast('Ya tienes 60 mensajes destacados. Quita alguno primero.', 3500); return; }
+            const entry = { t: String(msg.text || '').slice(0, 200), f: msg.senderId, c: msgChatKey(msg), d: Date.now() };
+            map[msg.id] = entry;
+            currentUserData.starred = map;
+            renderMessages();
+            await ref.update({ ['starred.' + msg.id]: entry });
+            showToast('⭐ Mensaje destacado', 2000);
+        }
+    } catch (e) { console.error('Error al destacar:', e); showToast('No se pudo destacar el mensaje.', 3000); }
+}
+function closeStarredModal() { const m = document.getElementById('starred-modal'); if (m) m.classList.remove('active'); }
+function entityForChatKey(key) {
+    if (!auth.currentUser) return null;
+    if (key === auth.currentUser.uid) return selfNotesEntity();
+    return allGroups.find(g => g.uid === key) || allUsers.find(u => u.uid === key) || null;
+}
+function openStarredModal() {
+    let m = document.getElementById('starred-modal');
+    if (!m) {
+        m = mkEl('div', 'modal'); m.id = 'starred-modal';
+        m.innerHTML = '<div class="modal-content" style="max-width:460px; height:auto; max-height:90vh;"><div class="modal-header"><h2>⭐ Mensajes destacados</h2><i class="fas fa-times" id="close-starred-modal"></i></div><div class="modal-body" id="starred-body"></div></div>';
+        document.body.appendChild(m);
+        m.querySelector('#close-starred-modal').addEventListener('click', closeStarredModal);
+        m.addEventListener('click', (e) => { if (e.target === m) closeStarredModal(); });
+    }
+    const body = m.querySelector('#starred-body');
+    body.innerHTML = '';
+    const items = Object.keys(starredMap()).map(id => Object.assign({ id: id }, starredMap()[id])).sort((a, b) => (b.d || 0) - (a.d || 0));
+    if (!items.length) {
+        body.appendChild(mkEl('div', 'starred-empty', 'Todavía no has destacado nada. Mantén pulsado un mensaje (o clic derecho en el ordenador) y toca ⭐.'));
+    }
+    items.forEach(it => {
+        const row = mkEl('div', 'starred-item');
+        const ent = entityForChatKey(it.c);
+        const chatName = ent ? (ent.isGroup ? ent.name : (ent.isSelfNotes ? 'Notas para mí' : getDisplayName(ent))) : 'Chat';
+        const from = (auth.currentUser && it.f === auth.currentUser.uid) ? 'Tú' : (nameOfUid(it.f) || '');
+        const head = mkEl('div', 'starred-head', from + ' · ' + chatName + ' · ' + new Date(it.d || 0).toLocaleDateString('es-ES'));
+        const txt = mkEl('div', 'starred-text', it.t || '');
+        const rm = mkEl('button', 'starred-remove', '✕'); rm.type = 'button'; rm.title = 'Quitar de destacados';
+        rm.addEventListener('click', (e) => { e.stopPropagation(); toggleStar({ id: it.id }); setTimeout(openStarredModal, 50); });
+        row.appendChild(head); row.appendChild(txt); row.appendChild(rm);
+        row.addEventListener('click', () => {
+            if (!ent) { showToast('Ese chat ya no está disponible.', 2500); return; }
+            closeStarredModal(); if (aliasModal) aliasModal.classList.remove('active');
+            openChatWith(ent);
+            setTimeout(() => {
+                const el = chatMessages.querySelector('.message[data-id="' + it.id + '"]');
+                if (el) { el.scrollIntoView({ block: 'center', behavior: 'smooth' }); el.classList.add('flash-star'); setTimeout(() => el.classList.remove('flash-star'), 1800); }
+                else showToast('Ese mensaje ya no está en el chat.', 2500);
+            }, 350);
+        });
+        body.appendChild(row);
+    });
+    m.classList.add('active');
+}
+
+// ───── Instalar como app (PWA) ─────
+let deferredInstallPrompt = null;
+function updateInstallUi() {
+    const btn = document.getElementById('btn-install-app');
+    const hint = document.getElementById('install-hint');
+    const standalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true;
+    if (!btn || !hint) return;
+    if (standalone) { btn.style.display = 'none'; hint.textContent = '✅ Ya estás usando ChatSEK como app.'; return; }
+    btn.style.display = deferredInstallPrompt ? '' : 'none';
+    const ios = /iphone|ipad|ipod/i.test(navigator.userAgent || '');
+    hint.textContent = deferredInstallPrompt ? 'Instálala para abrirla con su icono, a pantalla completa.'
+        : (ios ? 'En iPhone/iPad: pulsa el botón Compartir y luego «Añadir a pantalla de inicio».'
+            : 'En Chrome: menú ⋮ → «Instalar ChatSEK» (o «Añadir a pantalla de inicio» en el móvil).');
+}
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferredInstallPrompt = e; updateInstallUi(); });
+window.addEventListener('appinstalled', () => { deferredInstallPrompt = null; updateInstallUi(); showToast('✅ ChatSEK instalada', 3000); });
+if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => { }); });
+}
+(function setupExtras426() {
+    const on = (id, fn) => { const el = document.getElementById(id); if (el) el.addEventListener('click', fn); };
+    on('btn-open-starred', () => openStarredModal());
+    on('btn-open-badges', () => openBadges(currentUserData));
+    on('btn-install-app', async () => {
+        if (!deferredInstallPrompt) return;
+        try { deferredInstallPrompt.prompt(); await deferredInstallPrompt.userChoice; } catch (e) { }
+        deferredInstallPrompt = null; updateInstallUi();
+    });
+    if (typeof btnEditAlias !== 'undefined' && btnEditAlias) btnEditAlias.addEventListener('click', updateInstallUi);
+    // Tocar la foto o el nombre del chat abierto = ver sus insignias
+    const openFromHeader = () => {
+        if (!activeChatUser || activeChatUser.isGroup) return;
+        openBadges(activeChatUser.isSelfNotes ? currentUserData : activeChatUser);
+    };
+    const hi = document.getElementById('active-contact-img'); if (hi) { hi.style.cursor = 'pointer'; hi.addEventListener('click', openFromHeader); }
+    const hn = document.getElementById('active-contact-name'); if (hn) { hn.style.cursor = 'pointer'; hn.addEventListener('click', openFromHeader); }
+})();
+
+// ───── Pantalla de dibujo ─────
+const DRAW_W = 400, DRAW_H = 300, DRAW_TRIES = 3, DRAW_MAX_CHARS = 100000;
+const DRAW_COLORS = ['#1e293b', '#ef4444', '#f97316', '#facc15', '#22c55e', '#3b82f6', '#a855f7', '#ffffff'];
+const DRAW_WIDTHS = [3, 7, 14];
+const DRAW_WORDS = ['casa', 'sol', 'luna', 'estrella', 'árbol', 'flor', 'gato', 'perro', 'pez', 'pájaro', 'coche', 'bicicleta', 'avión', 'barco', 'cohete', 'pelota', 'helado', 'pizza', 'manzana', 'plátano', 'corazón', 'nube', 'lluvia', 'montaña', 'playa', 'mariposa', 'tortuga', 'elefante', 'jirafa', 'robot', 'dinosaurio', 'castillo', 'dragón', 'payaso', 'guitarra', 'reloj', 'gafas', 'zapato', 'sombrero', 'paraguas', 'llave', 'libro', 'lápiz', 'mochila', 'tren', 'autobús', 'fantasma', 'corona', 'espada', 'serpiente', 'araña', 'caracol', 'cangrejo', 'pingüino', 'conejo', 'vaca', 'ratón', 'tiburón'];
+function pickDrawWords(n) { return pickN(DRAW_WORDS.length, n).map(i => DRAW_WORDS[i]); }
+function parseStrokePts(s) {
+    const a = String(s || '').split(',').map(Number); const pts = [];
+    for (let i = 0; i + 1 < a.length; i += 2) if (isFinite(a[i]) && isFinite(a[i + 1])) pts.push([a[i], a[i + 1]]);
+    return pts;
+}
+function drawStrokesOn(canvas, strokes) {
+    const ctx = canvas.getContext && canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, DRAW_W, DRAW_H);
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    (strokes || []).forEach(st => {
+        const pts = parseStrokePts(st.p); if (!pts.length) return;
+        const col = DRAW_COLORS[st.c] || '#1e293b', w = DRAW_WIDTHS[st.w] || 7;
+        ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineWidth = w;
+        if (pts.length === 1) { ctx.beginPath(); ctx.arc(pts[0][0], pts[0][1], w / 2, 0, Math.PI * 2); ctx.fill(); return; }
+        ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+        ctx.stroke();
+    });
+}
+function closeDrawPad() { const o = document.getElementById('draw-pad'); if (o) o.remove(); }
+function openDrawPad(word) {
+    closeDrawPad();
+    const ov = mkEl('div'); ov.id = 'draw-pad';
+    ov.innerHTML = '<div class="local-game-card"><div class="local-game-head"><h3>🎨 Dibuja: <span id="draw-pad-word"></span></h3><button type="button" id="draw-pad-close" title="Cerrar">✕</button></div><div id="draw-pad-body" class="fs-body"></div></div>';
+    document.body.appendChild(ov);
+    ov.querySelector('#draw-pad-word').textContent = String(word).toUpperCase();
+    ov.querySelector('#draw-pad-close').addEventListener('click', closeDrawPad);
+    const body = ov.querySelector('#draw-pad-body');
+    body.appendChild(mkEl('div', 'game-players', 'Dibuja sin escribir letras ni números. ' + (activeChatUser ? getDisplayName(activeChatUser) : 'Tu amigo') + ' tendrá ' + DRAW_TRIES + ' intentos para adivinarlo.'));
+    const cv = mkEl('canvas', 'draw-canvas'); cv.width = DRAW_W; cv.height = DRAW_H;
+    body.appendChild(cv);
+    const strokes = []; let cur = null, color = 0, width = 1;
+    const redraw = () => drawStrokesOn(cv, cur ? strokes.concat([{ c: cur.c, w: cur.w, p: cur.pts.join(',') }]) : strokes);
+    const pos = (e) => {
+        const r = cv.getBoundingClientRect();
+        const x = Math.max(0, Math.min(DRAW_W, Math.round((e.clientX - r.left) * DRAW_W / (r.width || DRAW_W))));
+        const y = Math.max(0, Math.min(DRAW_H, Math.round((e.clientY - r.top) * DRAW_H / (r.height || DRAW_H))));
+        return [x, y];
+    };
+    const total = () => strokes.reduce((n, s) => n + s.p.length, 0);
+    cv.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        try { cv.setPointerCapture(e.pointerId); } catch (er) { }
+        const p = pos(e); cur = { c: color, w: width, pts: [p[0], p[1]] }; redraw();
+    });
+    cv.addEventListener('pointermove', (e) => {
+        if (!cur) return; e.preventDefault();
+        const p = pos(e), n = cur.pts.length;
+        if (n >= 1200) return;
+        if (Math.abs(p[0] - cur.pts[n - 2]) + Math.abs(p[1] - cur.pts[n - 1]) < 3) return;
+        cur.pts.push(p[0], p[1]); redraw();
+    });
+    const end = () => {
+        if (!cur) return;
+        const s = { c: cur.c, w: cur.w, p: cur.pts.join(',') }; cur = null;
+        if (total() + s.p.length > DRAW_MAX_CHARS) { showToast('¡Demasiado detalle! Borra algo o deshaz.', 3000); redraw(); return; }
+        strokes.push(s); redraw();
+    };
+    cv.addEventListener('pointerup', end); cv.addEventListener('pointercancel', end);
+    const colors = mkEl('div', 'draw-colors');
+    DRAW_COLORS.forEach((c, i) => {
+        const b = mkEl('button', 'draw-color' + (i === 0 ? ' sel' : '')); b.type = 'button'; b.style.background = c; b.dataset.color = String(i);
+        b.title = i === DRAW_COLORS.length - 1 ? 'Goma de borrar' : 'Color';
+        if (i === DRAW_COLORS.length - 1) b.textContent = '🧽';
+        b.addEventListener('click', () => { color = i; colors.querySelectorAll('.draw-color').forEach(x => x.classList.remove('sel')); b.classList.add('sel'); });
+        colors.appendChild(b);
+    });
+    body.appendChild(colors);
+    const widths = mkEl('div', 'draw-widths');
+    DRAW_WIDTHS.forEach((w, i) => {
+        const b = mkEl('button', 'draw-width' + (i === 1 ? ' sel' : '')); b.type = 'button'; b.dataset.width = String(i);
+        const dot = mkEl('span', 'draw-dot'); dot.style.width = dot.style.height = (6 + i * 7) + 'px'; b.appendChild(dot);
+        b.addEventListener('click', () => { width = i; widths.querySelectorAll('.draw-width').forEach(x => x.classList.remove('sel')); b.classList.add('sel'); });
+        widths.appendChild(b);
+    });
+    body.appendChild(widths);
+    const act = mkEl('div', 'draw-actions');
+    const undo = mkEl('button', 'draw-act', '↶ Deshacer'); undo.type = 'button'; undo.addEventListener('click', () => { strokes.pop(); redraw(); });
+    const clear = mkEl('button', 'draw-act', '🗑 Borrar todo'); clear.type = 'button'; clear.addEventListener('click', () => { strokes.length = 0; redraw(); });
+    const send = mkEl('button', 'btn-login draw-send', '✅ Enviar dibujo'); send.type = 'button';
+    send.addEventListener('click', () => {
+        if (!strokes.length) { showToast('¡Dibuja algo primero!', 2500); return; }
+        closeDrawPad();
+        createGame('draw', { word: String(word), strokes: strokes.map(s => ({ c: s.c, w: s.w, p: s.p })) });
+    });
+    act.appendChild(undo); act.appendChild(clear); body.appendChild(act); body.appendChild(send);
+    redraw();
+    ov.style.display = 'flex';
+}
+function renderDrawSetup(body, title) {
+    title.textContent = '🎨 Dibujar y adivinar';
+    const box = mkEl('div', 'game-choices');
+    box.appendChild(mkEl('div', 'game-mode-note', 'Elige qué vas a dibujar. ¡No se lo digas a ' + getDisplayName(activeChatUser) + '!'));
+    if (!gameMenu.drawChoices) gameMenu.drawChoices = pickDrawWords(3);
+    gameMenu.drawChoices.forEach(w => {
+        const b = mkEl('button', 'game-choice draw-word-choice'); b.type = 'button'; b.dataset.word = w;
+        b.appendChild(mkEl('span', 'gc-icon', '✏️'));
+        b.appendChild(document.createTextNode(' ' + w.toUpperCase()));
+        b.addEventListener('click', () => { gameMenu.drawChoices = null; closeGameMenu(); openDrawPad(w); });
+        box.appendChild(b);
+    });
+    const more = mkEl('button', 'game-back draw-more', '🔄 Otras palabras'); more.type = 'button';
+    more.addEventListener('click', () => { gameMenu.drawChoices = null; renderGameMenu(); });
+    box.appendChild(more);
+    const back = mkEl('button', 'game-back'); back.type = 'button'; back.textContent = '← Atrás';
+    back.addEventListener('click', () => { gameMenu.step = 'mode'; gameMenu.drawChoices = null; renderGameMenu(); });
+    box.appendChild(back);
+    body.appendChild(box);
+}
+
+// ───── Datos: memoria, sopa de letras, preguntas ─────
+const MEM_EMOJIS = ['🐶', '🐱', '🦊', '🐼', '🐸', '🦁', '🐵', '🐙', '🍎', '🍕', '⚽', '🚀', '🌈', '🎸', '🍩', '🦄'];
+const MEM_PAIRS = 8;
+function newMemDeck() {
+    const ids = shuffled(Array.from({ length: MEM_EMOJIS.length }, (_, i) => i)).slice(0, MEM_PAIRS);
+    return shuffled(ids.concat(ids));
+}
+const WS_SIZE = 10, WS_WORDS = 6;
+const WS_DIRS = [[1, 0], [0, 1], [1, 1]];
+function genWordSearch(seed) {
+    const rnd = mulberry32(seed >>> 0);
+    const cat = HANG_CATS[Math.floor(rnd() * HANG_CATS.length)];
+    const pool = shuffled(cat.words.filter(w => w.length >= 4 && w.length <= 8), rnd);
+    const grid = new Array(WS_SIZE * WS_SIZE).fill('');
+    const placed = [];
+    for (let k = 0; k < pool.length && placed.length < WS_WORDS; k++) {
+        const w = pool[k];
+        for (let attempt = 0; attempt < 80; attempt++) {
+            const d = WS_DIRS[Math.floor(rnd() * WS_DIRS.length)];
+            const maxX = WS_SIZE - (d[0] ? w.length : 1), maxY = WS_SIZE - (d[1] ? w.length : 1);
+            const x = Math.floor(rnd() * (maxX + 1)), y = Math.floor(rnd() * (maxY + 1));
+            let okp = true;
+            for (let i = 0; i < w.length; i++) {
+                const c = grid[(y + d[1] * i) * WS_SIZE + (x + d[0] * i)];
+                if (c !== '' && c !== w[i]) { okp = false; break; }
+            }
+            if (!okp) continue;
+            for (let i = 0; i < w.length; i++) grid[(y + d[1] * i) * WS_SIZE + (x + d[0] * i)] = w[i];
+            placed.push({ w: w, x: x, y: y, dx: d[0], dy: d[1] });
+            break;
+        }
+    }
+    const L = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    for (let i = 0; i < grid.length; i++) if (grid[i] === '') grid[i] = L[Math.floor(rnd() * 26)];
+    return { cat: cat, words: placed.map(p => p.w), pos: placed, grid: grid };
+}
+function wsLineWord(puz, i1, i2) {
+    const x1 = i1 % WS_SIZE, y1 = Math.floor(i1 / WS_SIZE), x2 = i2 % WS_SIZE, y2 = Math.floor(i2 / WS_SIZE);
+    const dx = x2 - x1, dy = y2 - y1;
+    if (!(dx === 0 || dy === 0 || Math.abs(dx) === Math.abs(dy))) return null;
+    const len = Math.max(Math.abs(dx), Math.abs(dy)) + 1;
+    const sx = Math.sign(dx), sy = Math.sign(dy);
+    let s = ''; const cells = [];
+    for (let i = 0; i < len; i++) { const idx = (y1 + sy * i) * WS_SIZE + (x1 + sx * i); s += puz.grid[idx]; cells.push(idx); }
+    return { s: s, cells: cells };
+}
+function wsFindWord(puz, i1, i2) {
+    if (i1 === i2) return -1;
+    const lw = wsLineWord(puz, i1, i2); if (!lw) return -1;
+    const rev = lw.s.split('').reverse().join('');
+    return puz.words.findIndex(w => w === lw.s || w === rev);
+}
+function wsCellsOfWord(puz, i) {
+    const p = puz.pos[i]; const out = [];
+    for (let k = 0; k < p.w.length; k++) out.push((p.y + p.dy * k) * WS_SIZE + (p.x + p.dx * k));
+    return out;
+}
+// owners: array por palabra: '', 'me' o 'other'
+function wsRender(container, puz, owners, selIdx, onCell) {
+    const grid = mkEl('div', 'ws-grid');
+    const cls = new Array(puz.grid.length).fill('');
+    owners.forEach((o, i) => { if (o) wsCellsOfWord(puz, i).forEach(c => { cls[c] = o === 'me' ? ' f-me' : ' f-other'; }); });
+    puz.grid.forEach((ch, i) => {
+        const b = mkEl('button', 'ws-cell' + cls[i] + (selIdx === i ? ' sel' : ''), ch);
+        b.type = 'button'; b.dataset.i = String(i);
+        b.addEventListener('click', (e) => { e.stopPropagation(); onCell(i); });
+        grid.appendChild(b);
+    });
+    container.appendChild(grid);
+    const list = mkEl('div', 'ws-words');
+    puz.words.forEach((w, i) => list.appendChild(mkEl('span', 'ws-word' + (owners[i] ? (owners[i] === 'me' ? ' f-me' : ' f-other') : ''), (owners[i] ? '✔ ' : '') + w)));
+    container.appendChild(list);
+}
+const WYR_BANK = [
+    ['Poder volar', 'Ser invisible'], ['Vivir en la playa', 'Vivir en la montaña'], ['Comer pizza siempre', 'Comer helado siempre'],
+    ['Tener un perro', 'Tener un gato'], ['Ser muy rápido', 'Ser muy fuerte'], ['Viajar al espacio', 'Viajar al fondo del mar'],
+    ['Hablar con los animales', 'Hablar todos los idiomas'], ['Verano todo el año', 'Invierno todo el año'],
+    ['Videojuegos sin parar', 'Deporte sin parar'], ['Ser famoso', 'Ser millonario'], ['No tener deberes nunca', 'No tener exámenes nunca'],
+    ['Un día en un parque de atracciones', 'Un día en la piscina'], ['Un robot de mascota', 'Un dinosaurio de mascota'],
+    ['Dormir hasta tarde', 'Levantarte pronto para jugar'], ['Vivir en un castillo', 'Vivir en una casa en un árbol'],
+    ['Chocolate', 'Caramelos'], ['Superfuerza', 'Superinteligencia'], ['Ver una peli en el cine', 'Ver una peli en casa con manta'],
+    ['Ser un héroe', 'Ser un inventor'], ['Cumple con tarta gigante', 'Cumple con regalo gigante'],
+    ['Un amigo muy gracioso', 'Un amigo muy listo'], ['Tocar la guitarra', 'Tocar el piano'], ['Que nieve todos los días', 'Que haga sol todos los días'],
+    ['Parar el tiempo', 'Volver atrás en el tiempo'], ['Un día sin móvil', 'Un día sin tele'], ['Jugar al fútbol', 'Jugar al baloncesto'],
+    ['Comer solo pasta', 'Comer solo arroz'], ['Una mochila mágica', 'Unas zapatillas mágicas'], ['Ser mayor ya', 'Ser niño siempre'],
+    ['Una piscina en casa', 'Un cine en casa']
+];
+const SNT_BANK = [
+    '¿Te gustan las verduras?', '¿Has soñado que volabas?', '¿Te daría miedo dormir solo en una casa enorme?', '¿Has comido pizza con piña?',
+    '¿Te gustaría vivir en la Luna?', '¿Has gastado una broma a alguien?', '¿Te has quedado dormido en clase?', '¿Te gusta madrugar los fines de semana?',
+    '¿Tienes una mascota?', '¿Te gustaría tener un superpoder?', '¿Has ganado alguna vez un concurso?', '¿Has visto una estrella fugaz?',
+    '¿Te gusta bailar?', '¿Te da miedo la oscuridad?', '¿Te gustaría ser youtuber?', '¿Has perdido algo importante?', '¿Has llorado viendo una peli?',
+    '¿Has hecho trampas jugando?', '¿Te gustaría viajar a otro país?', '¿Sabes nadar?', '¿Has ido de acampada?', '¿Cantas en la ducha?',
+    '¿Has hablado en sueños?', '¿Te gusta leer?', '¿Has tenido hipo en un momento muy serio?', '¿Te gustaría tener un robot en casa?',
+    '¿Has subido a un árbol?', '¿Te ríes cuando no debes?', '¿Has comido algo que te daba asco?', '¿Te gustaría ser astronauta?'
+];
+const SNT_OPTIONS = ['✅ Sí', '❌ No', '🤷 Tal vez', '🚫 Nunca'];
+const DUO_ROUNDS = 5;
+function duoBank(kind) { return kind === 'wyr' ? WYR_BANK : SNT_BANK; }
+function duoQuestion(kind, qIdx) {
+    if (kind === 'wyr') { const p = WYR_BANK[qIdx]; return { text: '¿Qué prefieres?', options: [p[0], p[1]] }; }
+    return { text: SNT_BANK[qIdx], options: SNT_OPTIONS };
+}
+function duoMatches(a, b) { let n = 0; for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] === b[i]) n++; return n; }
+function duoVerdict(n, total) {
+    if (n >= total - 1) return '🤝 ¡Sois almas gemelas!';
+    if (n >= Math.ceil(total / 2)) return '😄 Os parecéis bastante';
+    return '😆 ¡Sois muy diferentes!';
+}
+function duoRows(container, kind, qs, ansA, ansB, nameA, nameB) {
+    const list = mkEl('div', 'duo-rows');
+    qs.forEach((qi, i) => {
+        const q = duoQuestion(kind, qi);
+        const a = Number(String(ansA)[i]), b = Number(String(ansB)[i]);
+        const row = mkEl('div', 'duo-row' + (a === b ? ' same' : ' diff'));
+        row.appendChild(mkEl('div', 'duo-q', (i + 1) + '. ' + (kind === 'wyr' ? (q.options[0] + '  o  ' + q.options[1]) : q.text)));
+        row.appendChild(mkEl('div', 'duo-a', nameA + ': ' + q.options[a] + '  ·  ' + nameB + ': ' + q.options[b] + '  ' + (a === b ? '🟰' : '✖')));
+        list.appendChild(row);
+    });
+    container.appendChild(list);
+}
+
+// ───── Juegos en el chat (nuevos) ─────
+function makeGame426(kind, opts, me, other) {
+    if (kind === 'draw') return { text: '🎮 Dibujar y adivinar', game: { kind: 'draw', setter: me, guesser: other, word: String(opts.word || ''), strokes: opts.strokes || [], guesses: [], status: 'playing' } };
+    if (kind === 'mem') return { text: '🎮 Memoria', game: { kind: 'mem', a: me, b: other, deck: newMemDeck(), matched: '-'.repeat(MEM_PAIRS * 2), open: [], turn: me, status: 'playing' } };
+    if (kind === 'ws') return { text: '🎮 Sopa de letras', game: { kind: 'ws', a: me, b: other, seed: Math.floor(Math.random() * 2000000000) + 1, claims: {}, status: 'playing' } };
+    if (kind === 'wyr') return { text: '🎮 ¿Qué prefieres?', game: { kind: 'wyr', a: me, b: other, qs: pickN(WYR_BANK.length, DUO_ROUNDS), ans: {}, status: 'playing' } };
+    if (kind === 'snt') return { text: '🎮 Sí, no, tal vez o nunca', game: { kind: 'snt', a: me, b: other, qs: pickN(SNT_BANK.length, DUO_ROUNDS), ans: {}, status: 'playing' } };
+    return null;
+}
+function gameRematch426(msg) {
+    const g = msg.game;
+    if (g.kind === 'draw') { openGameMenu('draw'); if (canSendGame()) { gameMenu.step = 'setup'; renderGameMenu(); } return; }
+    const swapped = (g.kind === 'mem' || g.kind === 'ws' || g.kind === 'wyr' || g.kind === 'snt') ? makeGame426(g.kind, {}, g.b, g.a) : null;
+    if (swapped) return sendMessage(swapped.text, 'game', false, { game: swapped.game });
+}
+async function updateGameFields(msgId, fields) {
+    try { await db.collection('messages').doc(msgId).update(fields); recordPlayed(msgIdKind(msgId)); }
+    catch (e) { console.error('Error en el juego:', e); showToast('No se pudo jugar. Inténtalo otra vez.', 3000); }
+}
+function msgIdKind(msgId) { const m = allMessages.find(x => x.id === msgId); return m && m.game ? m.game.kind : ''; }
+
+async function playDraw(msgId, raw) {
+    const m = findGameMsg(msgId, 'draw'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid;
+    const prev = Array.isArray(g.guesses) ? g.guesses : [];
+    const guess = normLetters(raw);
+    if (g.status !== 'playing' || g.guesser !== me || !guess || guess.length > 20 || prev.indexOf(guess) !== -1 || prev.length >= DRAW_TRIES) return;
+    if (hasProfanity(String(raw))) { showToast('Esa palabra no está permitida.', 2500); return; }
+    const guesses = prev.concat([guess]);
+    const f = { 'game.guesses': guesses };
+    if (guess === normLetters(g.word)) f['game.status'] = 'won';
+    else if (guesses.length >= DRAW_TRIES) f['game.status'] = 'lost';
+    await updateGameFields(msgId, f);
+}
+async function playMem(msgId, idx) {
+    const m = findGameMsg(msgId, 'mem'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid;
+    if (g.status !== 'playing' || g.turn !== me || !(idx >= 0 && idx < g.deck.length) || g.matched[idx] !== '-') return;
+    let open = Array.isArray(g.open) ? g.open.slice() : [];
+    if (open.length >= 2) open = [];
+    if (open.indexOf(idx) !== -1) return;
+    open.push(idx);
+    if (open.length === 1) { await updateGameFields(msgId, { 'game.open': open }); return; }
+    const other = me === g.a ? g.b : g.a;
+    if (g.deck[open[0]] === g.deck[open[1]]) {
+        const ch = me === g.a ? 'a' : 'b';
+        const arr = g.matched.split(''); arr[open[0]] = ch; arr[open[1]] = ch;
+        const matched = arr.join('');
+        const f = { 'game.open': [], 'game.matched': matched };
+        if (matched.indexOf('-') === -1) {
+            const na = matched.split('a').length - 1, nb = matched.split('b').length - 1;
+            f['game.status'] = na === nb ? 'draw' : 'won';
+            f['game.winner'] = na === nb ? '' : (na > nb ? g.a : g.b);
+        }
+        await updateGameFields(msgId, f);
+    } else {
+        await updateGameFields(msgId, { 'game.open': open, 'game.turn': other });
+    }
+}
+async function playWs(msgId, wordIdx) {
+    const m = findGameMsg(msgId, 'ws'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid;
+    const puz = genWordSearch(g.seed), claims = g.claims || {};
+    if (g.status !== 'playing' || (me !== g.a && me !== g.b) || !(wordIdx >= 0 && wordIdx < puz.words.length) || claims[String(wordIdx)]) return;
+    const f = { ['game.claims.' + wordIdx]: me };
+    const done = Object.keys(claims).length + 1 >= puz.words.length;
+    if (done) f['game.status'] = 'done';
+    await updateGameFields(msgId, f);
+}
+async function playDuo(msgId, opt) {
+    const m = allMessages.find(x => x.id === msgId);
+    if (!m || !m.game || (m.game.kind !== 'wyr' && m.game.kind !== 'snt') || !auth.currentUser) return;
+    const g = m.game, me = auth.currentUser.uid;
+    const max = g.kind === 'wyr' ? 2 : 4;
+    if ((me !== g.a && me !== g.b) || !(opt >= 0 && opt < max)) return;
+    const mine = String((g.ans || {})[me] || '');
+    if (mine.length >= g.qs.length) return;
+    await updateGameFields(msgId, { ['game.ans.' + me]: mine + String(opt) });
+}
+
+function buildGameBox426(box, msg) {
+    const g = msg.game, me = auth.currentUser.uid, full = box.dataset.full === '1';
+    if (g.kind === 'draw') {
+        const iSet = me === g.setter, iGuess = me === g.guesser;
+        const guesses = Array.isArray(g.guesses) ? g.guesses : [];
+        box.appendChild(mkEl('div', 'game-title', '🎨 Dibujar y adivinar'));
+        box.appendChild(mkEl('div', 'game-players', iSet ? ('Tu dibujo: ' + String(g.word).toUpperCase()) : (nameOfUid(g.setter) + ' ha dibujado algo')));
+        const cv = mkEl('canvas', 'draw-view'); cv.width = DRAW_W; cv.height = DRAW_H;
+        box.appendChild(cv); drawStrokesOn(cv, g.strokes);
+        if (g.status === 'playing') box.appendChild(mkEl('div', 'draw-hint', 'Palabra de ' + normLetters(g.word).length + ' letras: ' + normLetters(g.word).split('').map(() => '_').join(' ')));
+        if (guesses.length) {
+            const list = mkEl('div', 'guess-list');
+            guesses.forEach(x => list.appendChild(mkEl('div', 'guess-row', (x === normLetters(g.word) ? '✅ ' : '❌ ') + x)));
+            box.appendChild(list);
+        }
+        if (g.status === 'playing' && iGuess) {
+            if (full) {
+                const row = mkEl('div', 'guess-input-row');
+                const inp = mkEl('input', 'draw-guess-input'); inp.type = 'text'; inp.maxLength = 20; inp.placeholder = '¿Qué es?'; inp.autocomplete = 'off';
+                const go = mkEl('button', 'guess-go', 'Probar'); go.type = 'button';
+                const send = () => { if (inp.value.trim()) playDraw(msg.id, inp.value); };
+                go.addEventListener('click', (e) => { e.stopPropagation(); send(); });
+                inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); send(); } });
+                row.appendChild(inp); row.appendChild(go); box.appendChild(row);
+            } else box.appendChild(mkEl('div', 'game-mode-note', 'Pulsa «Pantalla completa» para ver el dibujo grande y adivinar.'));
+        }
+        let status;
+        if (g.status === 'playing') status = iGuess ? ('👉 Intento ' + (guesses.length + 1) + ' de ' + DRAW_TRIES) : '⏳ ' + nameOfUid(g.guesser) + ' está adivinando…';
+        else if (g.status === 'won') status = iGuess ? '🎉 ¡Lo adivinaste!' : '😮 ' + nameOfUid(g.guesser) + ' lo adivinó';
+        else status = iGuess ? '😅 No lo adivinaste: era ' + String(g.word).toUpperCase() : '🎉 ¡Nadie lo adivinó!';
+        box.appendChild(mkEl('div', 'game-status', status));
+        trackGameResult(msg, g.status === 'playing' ? 'playing' : 'finished', g.status === 'won' ? g.guesser : (g.status === 'lost' ? g.setter : ''));
+        if (g.status !== 'playing') box.appendChild(rematchBtn(msg, '🔁 Ahora dibujo yo'));
+        return;
+    }
+    if (g.kind === 'mem') {
+        const na = g.matched.split('a').length - 1, nb = g.matched.split('b').length - 1;
+        box.appendChild(mkEl('div', 'game-title', '🃏 Memoria'));
+        box.appendChild(mkEl('div', 'game-players', nameOfUid(g.a) + ' (azul) ' + na + '  ·  ' + nameOfUid(g.b) + ' (naranja) ' + nb));
+        const open = Array.isArray(g.open) ? g.open : [];
+        const canPlay = g.status === 'playing' && g.turn === me;
+        const grid = mkEl('div', 'mem-grid');
+        g.deck.forEach((e, i) => {
+            const owner = g.matched[i];
+            const up = owner !== '-' || open.indexOf(i) !== -1;
+            const b = mkEl('button', 'mem-card' + (up ? ' up' : '') + (owner === 'a' ? ' m-a' : owner === 'b' ? ' m-b' : ''), up ? MEM_EMOJIS[e] : '❓');
+            b.type = 'button'; b.dataset.i = String(i);
+            b.disabled = !(canPlay && owner === '-');
+            b.addEventListener('click', (ev) => { ev.stopPropagation(); playMem(msg.id, i); });
+            grid.appendChild(b);
+        });
+        box.appendChild(grid);
+        let status;
+        if (g.status === 'playing') {
+            status = g.turn === me ? '👉 Te toca (da la vuelta a 2 cartas)' : '⏳ Turno de ' + nameOfUid(g.turn);
+            if (open.length === 2) status += ' · no eran pareja';
+        } else if (g.status === 'draw') status = '🤝 Empate';
+        else status = g.winner === me ? '🎉 ¡Ganaste!' : '😅 Ganó ' + nameOfUid(g.winner);
+        box.appendChild(mkEl('div', 'game-status', status));
+        trackGameResult(msg, g.status === 'playing' ? 'playing' : 'finished', g.status === 'won' ? g.winner : '');
+        if (g.status !== 'playing') box.appendChild(rematchBtn(msg));
+        return;
+    }
+    if (g.kind === 'ws') {
+        const puz = genWordSearch(g.seed), claims = g.claims || {};
+        const owners = puz.words.map((w, i) => claims[String(i)] ? (claims[String(i)] === me ? 'me' : 'other') : '');
+        const mine = owners.filter(o => o === 'me').length, theirs = owners.filter(o => o === 'other').length;
+        const other = me === g.a ? g.b : g.a;
+        box.appendChild(mkEl('div', 'game-title', '🔎 Sopa de letras · ' + puz.cat.icon + ' ' + puz.cat.name));
+        box.appendChild(mkEl('div', 'game-players', 'Tú ' + mine + '  ·  ' + nameOfUid(other) + ' ' + theirs + '  (de ' + puz.words.length + ')'));
+        const key = msg.id;
+        const sel = wsSel[key] === undefined ? null : wsSel[key];
+        const playing = g.status === 'playing' && (me === g.a || me === g.b);
+        wsRender(box, puz, owners, sel, (i) => {
+            if (!playing) return;
+            if (sel === null) { wsSel[key] = i; buildGameBox(box, msg); return; }
+            if (sel === i) { delete wsSel[key]; buildGameBox(box, msg); return; }
+            const w = wsFindWord(puz, sel, i); delete wsSel[key];
+            if (w >= 0 && !claims[String(w)]) playWs(msg.id, w); else { showToast(w >= 0 ? 'Esa palabra ya la encontraron.' : 'Esas letras no forman una palabra de la lista.', 1800); buildGameBox(box, msg); }
+        });
+        let status;
+        if (g.status === 'playing') status = sel === null ? '👆 Toca la primera y la última letra de una palabra' : '👆 Ahora toca la última letra';
+        else if (mine === theirs) status = '🤝 Empate';
+        else status = mine > theirs ? '🎉 ¡Ganaste!' : '😅 Ganó ' + nameOfUid(other);
+        box.appendChild(mkEl('div', 'game-status', status));
+        trackGameResult(msg, g.status === 'playing' ? 'playing' : 'finished', g.status === 'playing' ? '' : (mine === theirs ? '' : (mine > theirs ? me : other)));
+        if (g.status !== 'playing') box.appendChild(rematchBtn(msg));
+        return;
+    }
+    // ¿Qué prefieres? / Sí, no, tal vez o nunca
+    const qs = Array.isArray(g.qs) ? g.qs : [];
+    const ans = g.ans || {};
+    const iPlay = me === g.a || me === g.b;
+    const mineStr = String(ans[me] || '');
+    const bothDone = [g.a, g.b].every(u => String(ans[u] || '').length >= qs.length);
+    box.appendChild(mkEl('div', 'game-title', (g.kind === 'wyr' ? '🤔 ¿Qué prefieres?' : '🎭 Sí, no, tal vez o nunca')));
+    box.appendChild(mkEl('div', 'game-players', nameOfUid(g.a) + '  y  ' + nameOfUid(g.b)));
+    if (bothDone) {
+        duoRows(box, g.kind, qs, ans[g.a], ans[g.b], nameOfUid(g.a), nameOfUid(g.b));
+        const n = duoMatches(String(ans[g.a]), String(ans[g.b]));
+        box.appendChild(mkEl('div', 'game-status', 'Coincidís en ' + n + ' de ' + qs.length + ' · ' + duoVerdict(n, qs.length)));
+        trackGameResult(msg, 'finished', '');
+        box.appendChild(rematchBtn(msg, '🔁 Otra ronda'));
+        return;
+    }
+    trackGameResult(msg, 'playing', '');
+    if (iPlay && mineStr.length < qs.length) {
+        const qd = duoQuestion(g.kind, qs[mineStr.length]);
+        box.appendChild(mkEl('div', 'quiz-progress', 'Pregunta ' + (mineStr.length + 1) + ' de ' + qs.length));
+        box.appendChild(mkEl('div', 'quiz-q', qd.text));
+        const opts = mkEl('div', 'quiz-options');
+        qd.options.forEach((t, i) => {
+            const b = mkEl('button', 'quiz-opt', t); b.type = 'button';
+            b.addEventListener('click', (e) => { e.stopPropagation(); playDuo(msg.id, i); });
+            opts.appendChild(b);
+        });
+        box.appendChild(opts);
+    } else if (iPlay) {
+        const other = me === g.a ? g.b : g.a;
+        box.appendChild(mkEl('div', 'game-status', '✅ Ya has contestado. ⏳ Esperando a ' + nameOfUid(other) + '…'));
+    } else box.appendChild(mkEl('div', 'game-status', '⏳ Esperando a los jugadores…'));
+}
+const wsSel = {};
+
+// ───── Contra la IA: memoria, sopa de letras, preguntas ─────
+function localMem(body, laterRaw) {
+    let gen = 0;
+    const later = (fn, ms) => { const g = gen; laterRaw(() => { if (g === gen) fn(); }, ms); };
+    const lv = levelSelect(() => start());
+    let deck, matched, open, score, turn, busy, seen;
+    const remember = () => ({ easy: 0.3, normal: 0.65, hard: 0.95 }[lv.get()] || 0.65);
+    function start() { gen++; deck = newMemDeck(); matched = new Array(deck.length).fill(''); open = []; score = { me: 0, ai: 0 }; turn = 'me'; busy = false; seen = new Set(); draw(); }
+    function finished() { return matched.every(x => x); }
+    function draw() {
+        body.innerHTML = '';
+        body.appendChild(lv.row);
+        body.appendChild(mkEl('div', 'game-players', 'Tú ' + score.me + '  ·  IA ' + score.ai));
+        const grid = mkEl('div', 'mem-grid');
+        deck.forEach((e, i) => {
+            const up = matched[i] || open.indexOf(i) !== -1;
+            const b = mkEl('button', 'mem-card' + (up ? ' up' : '') + (matched[i] === 'me' ? ' m-a' : matched[i] === 'ai' ? ' m-b' : ''), up ? MEM_EMOJIS[e] : '❓');
+            b.type = 'button'; b.dataset.i = String(i); b.disabled = !!matched[i];
+            b.addEventListener('click', () => flip(i));
+            grid.appendChild(b);
+        });
+        body.appendChild(grid);
+        if (finished()) {
+            const won = score.me > score.ai;
+            body.appendChild(mkEl('div', 'game-status', score.me === score.ai ? '🤝 Empate' : (won ? '🎉 ¡Ganaste!' : '😅 Ganó la IA')));
+            body.appendChild(playAgainBtn(start));
+        } else body.appendChild(mkEl('div', 'game-status', turn === 'me' ? '👉 Te toca' : '🤖 Turno de la IA…'));
+    }
+    function flip(i) {
+        if (busy || turn !== 'me' || matched[i] || open.indexOf(i) !== -1 || open.length >= 2) return;
+        open.push(i); seen.add(i); draw();
+        if (open.length === 2) resolve('me');
+    }
+    function resolve(who) {
+        busy = true;
+        later(() => {
+            const a = open[0], b = open[1];
+            if (deck[a] === deck[b]) {
+                matched[a] = matched[b] = who; score[who]++; open = []; busy = false;
+                draw();
+                if (finished()) { if (score.me > score.ai) localWin('mem'); return; }
+                if (who === 'ai') later(aiMove, 500);
+            } else {
+                open = []; busy = false; turn = who === 'me' ? 'ai' : 'me'; draw();
+                if (turn === 'ai') later(aiMove, 600);
+            }
+        }, 800);
+    }
+    function aiMove() {
+        if (finished() || turn !== 'ai') return;
+        busy = true;
+        const unmatched = deck.map((e, i) => i).filter(i => !matched[i]);
+        const known = {}; let pair = null;
+        seen.forEach(i => { if (matched[i]) return; const k = deck[i]; if (known[k] !== undefined && known[k] !== i) pair = [known[k], i]; else known[k] = i; });
+        let c1, c2 = -1;
+        if (pair && Math.random() < remember()) { c1 = pair[0]; c2 = pair[1]; }
+        else {
+            const unseen = unmatched.filter(i => !seen.has(i));
+            const pool1 = unseen.length ? unseen : unmatched;
+            c1 = pool1[Math.floor(Math.random() * pool1.length)];
+        }
+        open = [c1]; seen.add(c1); draw();
+        later(() => {
+            if (c2 < 0) {
+                const k = deck[c1]; const match = [...seen].find(i => i !== c1 && !matched[i] && deck[i] === k);
+                if (match !== undefined && Math.random() < remember()) c2 = match;
+                else {
+                    const rest = unmatched.filter(i => i !== c1); const unseen2 = rest.filter(i => !seen.has(i));
+                    const pool2 = unseen2.length ? unseen2 : rest;
+                    c2 = pool2[Math.floor(Math.random() * pool2.length)];
+                }
+            }
+            open = [c1, c2]; seen.add(c2); draw(); resolve('ai');
+        }, 650);
+    }
+    start();
+}
+function localWs(body, laterRaw) {
+    let gen = 0;
+    const later = (fn, ms) => { const g = gen; laterRaw(() => { if (g === gen) fn(); }, ms); };
+    const lv = levelSelect(() => start());
+    let puz, owners, sel, aiTimer;
+    const delay = () => ({ easy: 26000, normal: 16000, hard: 9000 }[lv.get()] || 16000) * (0.7 + Math.random() * 0.6);
+    function start() { gen++; puz = genWordSearch(Math.floor(Math.random() * 2000000000) + 1); owners = new Array(puz.words.length).fill(''); sel = null; draw(); later(aiTick, delay()); }
+    function done() { return owners.every(x => x); }
+    function aiTick() {
+        if (done()) return;
+        const free = owners.map((o, i) => o ? -1 : i).filter(i => i >= 0);
+        owners[free[Math.floor(Math.random() * free.length)]] = 'other';
+        draw();
+        if (!done()) later(aiTick, delay()); else { if (owners.filter(o => o === 'me').length > owners.filter(o => o === 'other').length) localWin('ws'); }
+    }
+    function draw() {
+        body.innerHTML = '';
+        body.appendChild(lv.row);
+        const mine = owners.filter(o => o === 'me').length, ai = owners.filter(o => o === 'other').length;
+        body.appendChild(mkEl('div', 'game-title', '🔎 ' + puz.cat.icon + ' ' + puz.cat.name));
+        body.appendChild(mkEl('div', 'game-players', 'Tú ' + mine + '  ·  IA ' + ai + '  (de ' + puz.words.length + ') · ¡la IA también busca!'));
+        wsRender(body, puz, owners, sel, (i) => {
+            if (done()) return;
+            if (sel === null) { sel = i; draw(); return; }
+            if (sel === i) { sel = null; draw(); return; }
+            const w = wsFindWord(puz, sel, i); sel = null;
+            if (w >= 0 && !owners[w]) { owners[w] = 'me'; draw(); if (done() && owners.filter(o => o === 'me').length > owners.filter(o => o === 'other').length) localWin('ws'); }
+            else { showToast(w >= 0 ? 'Esa palabra ya está encontrada.' : 'Esas letras no forman una palabra de la lista.', 1500); draw(); }
+        });
+        if (done()) {
+            body.appendChild(mkEl('div', 'game-status', mine === ai ? '🤝 Empate' : (mine > ai ? '🎉 ¡Ganaste!' : '😅 Ganó la IA')));
+            body.appendChild(playAgainBtn(start));
+        } else body.appendChild(mkEl('div', 'game-status', sel === null ? '👆 Toca la primera y la última letra de una palabra' : '👆 Ahora toca la última letra'));
+    }
+    start();
+}
+function localDuo(kind) {
+    return function (body) {
+        let qs, i, mine, ai;
+        function start() { qs = pickN(duoBank(kind).length, DUO_ROUNDS); i = 0; mine = ''; ai = ''; draw(); }
+        function draw() {
+            body.innerHTML = '';
+            if (i >= qs.length) {
+                duoRows(body, kind, qs, mine, ai, 'Tú', 'IA');
+                const n = duoMatches(mine, ai);
+                body.appendChild(mkEl('div', 'game-status', 'Coincidís en ' + n + ' de ' + qs.length + ' · ' + duoVerdict(n, qs.length)));
+                body.appendChild(mkEl('div', 'local-note', 'La IA contesta al azar, ¡es solo para practicar! Con un amigo es mucho más divertido.'));
+                body.appendChild(playAgainBtn(start));
+                return;
+            }
+            const qd = duoQuestion(kind, qs[i]);
+            body.appendChild(mkEl('div', 'quiz-progress', 'Pregunta ' + (i + 1) + ' de ' + qs.length));
+            body.appendChild(mkEl('div', 'quiz-q', qd.text));
+            const opts = mkEl('div', 'quiz-options');
+            qd.options.forEach((t, k) => {
+                const b = mkEl('button', 'quiz-opt', t); b.type = 'button';
+                b.addEventListener('click', () => { mine += String(k); ai += String(Math.floor(Math.random() * qd.options.length)); i++; draw(); });
+                opts.appendChild(b);
+            });
+            body.appendChild(opts);
+        }
+        start();
+    };
+}
