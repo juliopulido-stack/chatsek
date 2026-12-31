@@ -20,7 +20,7 @@ try {
             new firebase.appCheck.ReCaptchaV3Provider('6LdyqYMsAAAAAPjGQD-PSjuIjarpCBXO-E-sw9sW'),
             true
         );
-        console.log("ChatSEK v3.4.26 - App Check activado.");
+        console.log("ChatSEK v3.4.27 - App Check activado.");
     }
 } catch (e) {
     console.error("App Check error:", e.message);
@@ -5590,6 +5590,8 @@ function renderGameMenu() {
     if (!body || !title) return;
     body.innerHTML = '';
     if (gameMenu.step === 'setup' && gameMenu.kind === 'draw') { renderDrawSetup(body, title); return; }
+    if (gameMenu.step === 'setup' && gameMenu.kind === 'coin') { renderCoinSetup(body, title); return; }
+    if (gameMenu.step === 'setup' && gameMenu.kind === 'pn') { renderPnSetup(body, title); return; }
     if (gameMenu.step === 'list') {
         title.textContent = '🎮 ¿A qué jugamos?';
         const box = mkEl('div', 'game-choices');
@@ -5597,7 +5599,7 @@ function renderGameMenu() {
             const b = mkEl('button', 'game-choice'); b.type = 'button'; b.dataset.kind = g.kind;
             b.appendChild(mkEl('span', 'gc-icon', g.icon));
             b.appendChild(document.createTextNode(' ' + g.name));
-            b.addEventListener('click', () => { gameMenu.step = 'mode'; gameMenu.kind = g.kind; gameMenu.error = ''; renderGameMenu(); });
+            b.addEventListener('click', () => { if (g.soloOnly) { closeGameMenu(); openLocalGame(g.kind); return; } gameMenu.step = 'mode'; gameMenu.kind = g.kind; gameMenu.error = ''; renderGameMenu(); });
             box.appendChild(b);
         });
         body.appendChild(box);
@@ -5612,17 +5614,17 @@ function renderGameMenu() {
             s.appendChild(mkEl('span', 'gc-icon', '💬'));
             s.appendChild(document.createTextNode(' Enviar a ' + getDisplayName(activeChatUser)));
             s.addEventListener('click', () => {
-                if (gameMenu.kind === 'hang' || gameMenu.kind === 'guess' || gameMenu.kind === 'draw') { gameMenu.step = 'setup'; gameMenu.error = ''; renderGameMenu(); }
+                if (gameMenu.kind === 'hang' || gameMenu.kind === 'guess' || gameMenu.kind === 'draw' || SETUP427.indexOf(gameMenu.kind) !== -1) { gameMenu.step = 'setup'; gameMenu.error = ''; renderGameMenu(); }
                 else { createGame(gameMenu.kind); }
             });
             box.appendChild(s);
         } else {
-            box.appendChild(mkEl('div', 'game-mode-note', info.noAi ? 'Este juego es para jugar con un amigo: abre su chat privado.' : 'En este chat solo se puede jugar contra la IA (para jugar con un amigo, abre su chat privado).'));
+            box.appendChild(mkEl('div', 'game-mode-note', info.noAi ? 'Este juego es para jugar con un amigo: abre su chat privado.' : (info.solo ? 'En este chat solo puedes jugar solo (para jugar con un amigo, abre su chat privado).' : 'En este chat solo se puede jugar contra la IA (para jugar con un amigo, abre su chat privado).')));
         }
         if (!info.noAi) {
             const ai = mkEl('button', 'game-choice game-mode-ai'); ai.type = 'button';
-            ai.appendChild(mkEl('span', 'gc-icon', '🤖'));
-            ai.appendChild(document.createTextNode(' Jugar contra la IA'));
+            ai.appendChild(mkEl('span', 'gc-icon', info.solo ? '🎯' : '🤖'));
+            ai.appendChild(document.createTextNode(info.solo ? ' Jugar solo' : ' Jugar contra la IA'));
             ai.addEventListener('click', () => { closeGameMenu(); openLocalGame(gameMenu.kind); });
             box.appendChild(ai);
         }
@@ -5961,7 +5963,7 @@ function guessHint(n, secret) { return n === secret ? '✅' : (n < secret ? '⬆
 async function createGameExtra(kind, opts) {
     if (!canSendGame() || !auth.currentUser) return;
     const me = auth.currentUser.uid, other = activeChatUser.uid;
-    const g426 = makeGame426(kind, opts, me, other);
+    const g426 = makeGame426(kind, opts, me, other) || makeGame427(kind, opts, me, other);
     if (g426) { closeGameMenu(); recordPlayed(kind); await sendMessage(g426.text, 'game', false, { game: g426.game }); return; }
     let game, text;
     if (kind === 'c4') { game = { kind: 'c4', board: '-'.repeat(C4_ROWS * C4_COLS), r: me, y: other, turn: me, status: 'playing', winner: '' }; text = '🎮 Cuatro en raya'; }
@@ -6021,6 +6023,7 @@ async function playQuiz(msgId, opt) {
 function gameRematchExtra(msg) {
     const g = msg.game;
     if (G426_KINDS.includes(g.kind)) return gameRematch426(msg);
+    if (G427_KINDS.includes(g.kind)) return gameRematch427(msg);
     if (g.kind === 'c4') return sendMessage('🎮 Cuatro en raya', 'game', false, { game: { kind: 'c4', board: '-'.repeat(C4_ROWS * C4_COLS), r: g.y, y: g.r, turn: g.y, status: 'playing', winner: '' } });
     if (g.kind === 'quiz') return sendMessage('🎮 Trivial', 'game', false, { game: { kind: 'quiz', a: g.b, b: g.a, qs: quizPick(QUIZ_ROUNDS), ans: {}, status: 'playing' } });
     openGameMenu(g.kind); // ahorcado y adivina: quien pulsa piensa la palabra/número
@@ -6034,6 +6037,7 @@ function rematchBtn(msg, label) {
 function buildGameBoxExtra(box, msg) {
     const g = msg.game, me = auth.currentUser.uid;
     if (G426_KINDS.includes(g.kind)) { buildGameBox426(box, msg); return; }
+    if (G427_KINDS.includes(g.kind)) { buildGameBox427(box, msg); return; }
     if (g.kind === 'c4') {
         box.appendChild(mkEl('div', 'game-title', '🔴🟡 Cuatro en raya'));
         box.appendChild(mkEl('div', 'game-players', nameOfUid(g.r) + ' = 🔴  ·  ' + nameOfUid(g.y) + ' = 🟡'));
@@ -6140,7 +6144,7 @@ let localGameCleanup = null;
 function closeLocalGame() {
     if (localGameCleanup) { try { localGameCleanup(); } catch (e) { } localGameCleanup = null; }
     const ov = document.getElementById('local-game');
-    hangTyping = null; hangFocusWanted = false;
+    hangTyping = null; hangFocusWanted = false; sdkKey = null;
     if (ov) ov.style.display = 'none';
 }
 function openLocalGame(kind) {
@@ -6155,14 +6159,14 @@ function openLocalGame(kind) {
     if (localGameCleanup) { try { localGameCleanup(); } catch (e) { } localGameCleanup = null; }
     hangTyping = null; hangFocusWanted = false;
     const info = gameInfo(kind);
-    ov.querySelector('#local-game-title').textContent = info.icon + ' ' + info.name + ' · contra la IA';
+    ov.querySelector('#local-game-title').textContent = info.icon + ' ' + info.name + (info.solo ? ' · solo' : ' · contra la IA');
     const body = ov.querySelector('#local-game-body');
     body.innerHTML = '';
     ov.style.display = 'flex';
     const timers = [];
-    localGameCleanup = () => timers.forEach(clearTimeout);
+    localGameCleanup = () => { timers.forEach(clearTimeout); sdkKey = null; };
     const later = (fn, ms) => { const t = setTimeout(fn, ms); timers.push(t); };
-    const runners = { ttt: localTtt, c4: localC4, rps: localRps, hang: localHang, guess: localGuess, quiz: localQuiz, mem: localMem, ws: localWs, wyr: localDuo('wyr'), snt: localDuo('snt') };
+    const runners = { ttt: localTtt, c4: localC4, rps: localRps, hang: localHang, guess: localGuess, quiz: localQuiz, mem: localMem, ws: localWs, wyr: localDuo('wyr'), snt: localDuo('snt'), fleet: localFleet, chk: localChk, dom: localDom, chain: localChain, pn: localPn, coin: localCoin, qq: localQq, tod: localTod, mole: localMole, sdk: localSdk };
     recordPlayed(kind);
     (runners[kind] || localTtt)(body, later);
 }
@@ -7266,4 +7270,1227 @@ function localDuo(kind) {
         }
         start();
     };
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════
+// v3.4.27: Hundir la flota, Damas, Dominó, Conecta palabras, Pares o nones,
+// Cara o cruz y dados, Quién es quién, Verdad/Reto/Mata-Salva-Besa-Casa,
+// Tapa topos y Sudoku
+// ═══════════════════════════════════════════════════════════════════════
+GAME_LIST.push(
+    { kind: 'fleet', icon: '🚢', name: 'Hundir la flota' },
+    { kind: 'chk', icon: '⚫', name: 'Damas' },
+    { kind: 'dom', icon: '🎴', name: 'Dominó' },
+    { kind: 'chain', icon: '🔗', name: 'Conecta palabras' },
+    { kind: 'pn', icon: '✌️', name: 'Pares o nones' },
+    { kind: 'coin', icon: '🪙', name: 'Cara o cruz y dados', solo: true },
+    { kind: 'qq', icon: '🕵️', name: 'Quién es quién' },
+    { kind: 'tod', icon: '🔥', name: 'Verdad, reto y más', solo: true },
+    { kind: 'mole', icon: '🐹', name: 'Tapa topos', solo: true, soloOnly: true },
+    { kind: 'sdk', icon: '🔢', name: 'Sudoku', solo: true, soloOnly: true }
+);
+const G427_KINDS = ['fleet', 'chk', 'dom', 'chain', 'pn', 'coin', 'qq', 'tod'];
+const SETUP427 = ['coin', 'pn'];
+G427_KINDS.forEach(k => GAME_NEW_KINDS.push(k));
+let sdkKey = null;
+const ui427 = {};
+function ranInt(n) { return Math.floor(Math.random() * n); }
+function pickOne(arr) { return arr[ranInt(arr.length)]; }
+function emptyStr(n) { return new Array(n + 1).join('-'); }
+
+// ───── Hundir la flota ─────
+const FL_N = 8, FL_SHIPS = [4, 3, 3, 2, 2];
+function flNewFleet() {
+    const g = new Array(FL_N * FL_N).fill('0');
+    FL_SHIPS.forEach((len, k) => {
+        for (let t = 0; t < 800; t++) {
+            const h = Math.random() < 0.5;
+            const x = ranInt(h ? FL_N - len + 1 : FL_N), y = ranInt(h ? FL_N : FL_N - len + 1);
+            const cells = [];
+            for (let i = 0; i < len; i++) cells.push((y + (h ? 0 : i)) * FL_N + x + (h ? i : 0));
+            if (cells.every(c => g[c] === '0')) { cells.forEach(c => { g[c] = String(k + 1); }); break; }
+        }
+    });
+    return g.join('');
+}
+function flShipSunk(fleet, shots, id) { for (let i = 0; i < fleet.length; i++) if (fleet[i] === id && shots[i] !== 'x') return false; return true; }
+function flAllSunk(fleet, shots) { for (let i = 0; i < fleet.length; i++) if (fleet[i] !== '0' && shots[i] !== 'x') return false; return true; }
+function flShoot(fleet, shots, i) {
+    const hit = fleet[i] !== '0'; const s = shots.split(''); s[i] = hit ? 'x' : 'o'; const ns = s.join('');
+    return { shots: ns, hit: hit, sunk: (hit && flShipSunk(fleet, ns, fleet[i])) ? fleet[i] : '', win: flAllSunk(fleet, ns) };
+}
+function flBoard(container, label, fleet, shots, showShips, onCell) {
+    const wrap = mkEl('div', 'fl-wrap');
+    wrap.appendChild(mkEl('div', 'fl-label', label));
+    const grid = mkEl('div', 'fl-grid');
+    for (let i = 0; i < FL_N * FL_N; i++) {
+        const sh = shots[i], ship = fleet[i] !== '0';
+        let cls = 'fl-cell', txt = '';
+        if (sh === 'o') { cls += ' miss'; txt = '•'; }
+        else if (sh === 'x') { cls += (flShipSunk(fleet, shots, fleet[i]) ? ' sunk' : ' hit'); txt = flShipSunk(fleet, shots, fleet[i]) ? '☠' : '💥'; }
+        else if (showShips && ship) cls += ' ship';
+        const b = mkEl('button', cls, txt); b.type = 'button'; b.dataset.i = String(i);
+        b.disabled = !onCell || sh !== '-';
+        if (onCell) b.addEventListener('click', (e) => { e.stopPropagation(); onCell(i); });
+        grid.appendChild(b);
+    }
+    wrap.appendChild(grid); container.appendChild(wrap);
+}
+async function playFleet(msgId, idx) {
+    const m = findGameMsg(msgId, 'fleet'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid;
+    if (g.status !== 'playing' || g.turn !== me || (me !== g.a && me !== g.b)) return;
+    const my = me === g.a ? 'a' : 'b', op = my === 'a' ? 'b' : 'a';
+    const myShots = g['s' + my];
+    if (!(idx >= 0 && idx < FL_N * FL_N) || myShots[idx] !== '-') return;
+    const res = flShoot(g['f' + op], myShots, idx);
+    const f = { ['game.s' + my]: res.shots, 'game.turn': op === 'a' ? g.a : g.b };
+    if (res.win) { f['game.status'] = 'won'; f['game.winner'] = me; }
+    showToast(res.sunk ? '💥 ¡Hundido!' : (res.hit ? '🔥 ¡Tocado!' : '💧 Agua'), 1500);
+    await updateGameFields(msgId, f);
+}
+
+// ───── Damas ─────
+const CK_ALL = [[-1, -1], [-1, 1], [1, -1], [1, 1]];
+const CK_FWD = { r: [[-1, -1], [-1, 1]], b: [[1, -1], [1, 1]] };
+function ckInit() {
+    let s = '';
+    for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) s += ((r + c) % 2 === 1) ? (r < 3 ? 'b' : (r > 4 ? 'r' : '-')) : '-';
+    return s;
+}
+function ckJumpsFrom(arr, idx, caps, king, side, out, start) {
+    const r = Math.floor(idx / 8), c = idx % 8; let found = false;
+    (king ? CK_ALL : CK_FWD[side]).forEach(d => {
+        const r2 = r + 2 * d[0], c2 = c + 2 * d[1];
+        if (r2 < 0 || r2 > 7 || c2 < 0 || c2 > 7) return;
+        const i1 = (r + d[0]) * 8 + (c + d[1]), i2 = r2 * 8 + c2, mid = arr[i1];
+        if (mid !== '-' && mid.toLowerCase() !== side && caps.indexOf(i1) === -1 && arr[i2] === '-') {
+            found = true;
+            const ncaps = caps.concat([i1]);
+            const becomesKing = !king && ((side === 'r' && r2 === 0) || (side === 'b' && r2 === 7));
+            if (becomesKing) out.push({ from: start, to: i2, caps: ncaps });
+            else ckJumpsFrom(arr, i2, ncaps, king, side, out, start);
+        }
+    });
+    if (!found && caps.length) out.push({ from: start, to: idx, caps: caps });
+}
+function ckMoves(board, side) {
+    const jumps = [], steps = [];
+    for (let i = 0; i < 64; i++) {
+        const ch = board[i]; if (ch === '-' || ch.toLowerCase() !== side) continue;
+        const king = ch !== ch.toLowerCase();
+        const arr = board.split(''); arr[i] = '-';
+        ckJumpsFrom(arr, i, [], king, side, jumps, i);
+        const r = Math.floor(i / 8), c = i % 8;
+        (king ? CK_ALL : CK_FWD[side]).forEach(d => {
+            const r1 = r + d[0], c1 = c + d[1];
+            if (r1 < 0 || r1 > 7 || c1 < 0 || c1 > 7) return;
+            if (board[r1 * 8 + c1] === '-') steps.push({ from: i, to: r1 * 8 + c1, caps: [] });
+        });
+    }
+    return jumps.length ? jumps : steps;
+}
+function ckApply(board, mv) {
+    const arr = board.split(''); let p = arr[mv.from];
+    arr[mv.from] = '-'; mv.caps.forEach(c => { arr[c] = '-'; });
+    const r = Math.floor(mv.to / 8);
+    if (p === 'r' && r === 0) p = 'R'; else if (p === 'b' && r === 7) p = 'B';
+    arr[mv.to] = p; return arr.join('');
+}
+function ckEval(board, side) {
+    let v = 0;
+    for (let i = 0; i < 64; i++) {
+        const ch = board[i]; if (ch === '-') continue;
+        const s = ch.toLowerCase(), king = ch !== s, r = Math.floor(i / 8);
+        let val = king ? 160 : 100 + (s === 'r' ? (7 - r) : r) * 3;
+        v += (s === side ? 1 : -1) * val;
+    }
+    return v;
+}
+function ckNega(board, side, depth, alpha, beta) {
+    const mvs = ckMoves(board, side);
+    if (!mvs.length) return -100000 - depth;
+    if (depth <= 0) return ckEval(board, side);
+    let best = -Infinity; const opp = side === 'r' ? 'b' : 'r';
+    for (const mv of mvs) {
+        const v = -ckNega(ckApply(board, mv), opp, depth - 1, -beta, -alpha);
+        if (v > best) best = v; if (best > alpha) alpha = best; if (alpha >= beta) break;
+    }
+    return best;
+}
+function ckAi(board, side, level) {
+    const mvs = ckMoves(board, side); if (!mvs.length) return null;
+    if (level === 'easy' && Math.random() < 0.6) return pickOne(mvs);
+    const depth = level === 'hard' ? 5 : (level === 'easy' ? 1 : 3);
+    const opp = side === 'r' ? 'b' : 'r'; let best = -Infinity, bestMvs = [];
+    mvs.forEach(mv => {
+        const v = -ckNega(ckApply(board, mv), opp, depth - 1, -Infinity, Infinity);
+        if (v > best) { best = v; bestMvs = [mv]; } else if (v === best) bestMvs.push(mv);
+    });
+    return pickOne(bestMvs);
+}
+// Dibuja el tablero. flip: girado para el jugador de negras. sel/targets: selección actual
+function ckBoardUi(container, board, flip, sel, targets, onCell) {
+    const grid = mkEl('div', 'ck-board');
+    for (let k = 0; k < 64; k++) {
+        const i = flip ? 63 - k : k, r = Math.floor(i / 8), c = i % 8;
+        const dark = (r + c) % 2 === 1, ch = board[i];
+        const sq = mkEl('button', 'ck-sq ' + (dark ? 'dark' : 'light') + (sel === i ? ' sel' : '') + (targets.indexOf(i) !== -1 ? ' target' : ''));
+        sq.type = 'button'; sq.dataset.i = String(i);
+        if (ch !== '-') sq.appendChild(mkEl('span', 'ck-p ' + ch.toLowerCase() + (ch !== ch.toLowerCase() ? ' king' : ''), ch !== ch.toLowerCase() ? '♛' : ''));
+        sq.addEventListener('click', (e) => { e.stopPropagation(); onCell(i); });
+        grid.appendChild(sq);
+    }
+    container.appendChild(grid);
+}
+async function playChk(msgId, from, to) {
+    const m = findGameMsg(msgId, 'chk'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid;
+    if (g.status !== 'playing' || g.turn !== me || (me !== g.a && me !== g.b)) return;
+    const side = me === g.a ? 'r' : 'b';
+    const mv = ckMoves(g.board, side).find(x => x.from === from && x.to === to); if (!mv) return;
+    const nb = ckApply(g.board, mv), opp = side === 'r' ? 'b' : 'r', other = me === g.a ? g.b : g.a;
+    const f = { 'game.board': nb, 'game.turn': other };
+    if (!ckMoves(nb, opp).length) { f['game.status'] = 'won'; f['game.winner'] = me; }
+    await updateGameFields(msgId, f);
+}
+
+// ───── Dominó ─────
+const DOM_TILES = [];
+for (let i = 0; i <= 6; i++) for (let j = i; j <= 6; j++) DOM_TILES.push([i, j]);
+function domEnds(board) {
+    if (!board || !board.length) return null;
+    return [Number(board[0].split('-')[0]), Number(board[board.length - 1].split('-')[1])];
+}
+function domSides(tileId, ends) {
+    const t = DOM_TILES[tileId];
+    if (!ends) return ['R'];
+    const out = [];
+    if (t[0] === ends[0] || t[1] === ends[0]) out.push('L');
+    if (t[0] === ends[1] || t[1] === ends[1]) out.push('R');
+    return out;
+}
+function domPlace(board, tileId, side) {
+    const t = DOM_TILES[tileId], ends = domEnds(board);
+    if (!ends) return [t[0] + '-' + t[1]];
+    const nb = board.slice();
+    if (side === 'L') nb.unshift(t[1] === ends[0] ? (t[0] + '-' + t[1]) : (t[1] + '-' + t[0]));
+    else nb.push(t[0] === ends[1] ? (t[0] + '-' + t[1]) : (t[1] + '-' + t[0]));
+    return nb;
+}
+function domPips(hand) { return hand.reduce((n, id) => n + DOM_TILES[id][0] + DOM_TILES[id][1], 0); }
+function domDeal(aId, bId) {
+    const all = shuffled(Array.from({ length: 28 }, (_, i) => i));
+    const ha = all.slice(0, 7), hb = all.slice(7, 14), pile = all.slice(14);
+    const best = (h) => { let b = -1; h.forEach(id => { const t = DOM_TILES[id]; const v = (t[0] === t[1] ? 100 : 0) + t[0] + t[1]; if (v > b) b = v; }); return b; };
+    return { ha: ha, hb: hb, pile: pile, starter: best(ha) >= best(hb) ? aId : bId };
+}
+function domAi(hand, board, level) {
+    const ends = domEnds(board); const opts = [];
+    hand.forEach(id => domSides(id, ends).forEach(s => opts.push({ id: id, side: s })));
+    if (!opts.length) return null;
+    if (level === 'easy') return pickOne(opts);
+    opts.sort((x, y) => (DOM_TILES[y.id][0] + DOM_TILES[y.id][1]) - (DOM_TILES[x.id][0] + DOM_TILES[x.id][1]));
+    return opts[0];
+}
+function domTileUi(txt, cls) {
+    const t = mkEl('span', 'dom-tile ' + (cls || ''));
+    const p = String(txt).split('-');
+    t.appendChild(mkEl('span', 'dom-half', p[0])); t.appendChild(mkEl('span', 'dom-sep')); t.appendChild(mkEl('span', 'dom-half', p[1]));
+    return t;
+}
+function domBoardUi(container, board) {
+    const row = mkEl('div', 'dom-board');
+    if (!board.length) row.appendChild(mkEl('div', 'dom-empty', 'Mesa vacía'));
+    board.forEach(e => row.appendChild(domTileUi(e)));
+    container.appendChild(row);
+}
+// mano: lista de ids; onTile(id, side) cuando se decide dónde colocar
+function domHandUi(container, hand, board, canPlay, selId, onSelect, onPlace) {
+    const ends = domEnds(board);
+    const row = mkEl('div', 'dom-hand');
+    hand.forEach(id => {
+        const t = DOM_TILES[id], sides = domSides(id, ends);
+        const b = mkEl('button', 'dom-btn' + (selId === id ? ' sel' : '') + (canPlay && sides.length ? '' : ' no')); b.type = 'button'; b.dataset.id = String(id);
+        b.disabled = !canPlay || !sides.length;
+        b.appendChild(domTileUi(t[0] + '-' + t[1]));
+        b.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (sides.length === 1 || !ends) onPlace(id, sides[0]); else onSelect(id);
+        });
+        row.appendChild(b);
+    });
+    container.appendChild(row);
+    if (selId !== null && selId !== undefined && canPlay) {
+        const ch = mkEl('div', 'dom-sides');
+        ['L', 'R'].forEach(s => {
+            if (domSides(selId, ends).indexOf(s) === -1) return;
+            const b = mkEl('button', 'game-rematch dom-side', s === 'L' ? '◀ Izquierda (' + ends[0] + ')' : 'Derecha (' + ends[1] + ') ▶'); b.type = 'button';
+            b.addEventListener('click', (e) => { e.stopPropagation(); onPlace(selId, s); });
+            ch.appendChild(b);
+        });
+        container.appendChild(ch);
+    }
+}
+async function playDom(msgId, tileId, side) {
+    const m = findGameMsg(msgId, 'dom'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid;
+    if (g.status !== 'playing' || g.turn !== me || (me !== g.a && me !== g.b)) return;
+    const my = me === g.a ? 'a' : 'b', other = me === g.a ? g.b : g.a;
+    const hand = (g['h' + my] || []).slice(); const pos = hand.indexOf(tileId);
+    const ends = domEnds(g.board || []);
+    if (pos === -1 || domSides(tileId, ends).indexOf(side) === -1) return;
+    hand.splice(pos, 1);
+    const f = { ['game.h' + my]: hand, 'game.board': domPlace(g.board || [], tileId, side), 'game.turn': other, 'game.passes': 0 };
+    if (!hand.length) { f['game.status'] = 'won'; f['game.winner'] = me; }
+    await updateGameFields(msgId, f);
+}
+async function drawDom(msgId) {
+    const m = findGameMsg(msgId, 'dom'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid;
+    if (g.status !== 'playing' || g.turn !== me) return;
+    const my = me === g.a ? 'a' : 'b', hand = (g['h' + my] || []).slice(), pile = (g.pile || []).slice();
+    const ends = domEnds(g.board || []);
+    if (!pile.length || hand.some(id => domSides(id, ends).length)) return;
+    hand.push(pile.shift());
+    await updateGameFields(msgId, { ['game.h' + my]: hand, 'game.pile': pile });
+}
+async function passDom(msgId) {
+    const m = findGameMsg(msgId, 'dom'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid;
+    if (g.status !== 'playing' || g.turn !== me) return;
+    const my = me === g.a ? 'a' : 'b', hand = g['h' + my] || [], ends = domEnds(g.board || []);
+    if ((g.pile || []).length || hand.some(id => domSides(id, ends).length)) return;
+    const passes = (g.passes || 0) + 1, other = me === g.a ? g.b : g.a;
+    const f = { 'game.turn': other, 'game.passes': passes };
+    if (passes >= 2) {
+        const pa = domPips(g.ha || []), pb = domPips(g.hb || []);
+        f['game.status'] = pa === pb ? 'draw' : 'won'; f['game.winner'] = pa === pb ? '' : (pa < pb ? g.a : g.b);
+    }
+    await updateGameFields(msgId, f);
+}
+
+// ───── Conecta palabras ─────
+const CHAIN_MIN = 3;
+let chainBankCache = null;
+function chainBank() {
+    if (chainBankCache) return chainBankCache;
+    const set = new Set();
+    HANG_CATS.forEach(c => c.words.forEach(w => set.add(w)));
+    DRAW_WORDS.forEach(w => set.add(normLetters(w)));
+    ['ARBOL', 'ALA', 'AGUA', 'AMIGO', 'ANILLO', 'BALON', 'BOTELLA', 'CASA', 'CAMINO', 'DADO', 'DEDO', 'DIENTE', 'ESCUELA', 'ESPEJO', 'FLOR', 'FRUTA', 'GLOBO', 'GUSANO', 'HOJA', 'HUEVO', 'HORMIGA', 'ISLA', 'IMAN', 'JUEGO', 'JABON', 'KILO', 'LIBRO', 'LAPIZ', 'LECHE', 'MANO', 'MESA', 'MUSEO', 'NIEVE', 'NUBE', 'NARIZ', 'OJO', 'OSO', 'OREJA', 'PAN', 'PATO', 'PLAYA', 'QUESO', 'RATON', 'RIO', 'ROPA', 'SAL', 'SOPA', 'SILLA', 'TREN', 'TAZA', 'TIERRA', 'UVA', 'UNICORNIO', 'VASO', 'VENTANA', 'VIENTO', 'XILOFONO', 'YATE', 'YOGUR', 'ZAPATO', 'ZANAHORIA', 'ZORRO', 'OVEJA', 'ABEJA', 'AVION', 'ANGEL', 'ESCALERA', 'NOCHE', 'ELFO', 'OLA', 'ARAÑA'].forEach(w => set.add(normLetters(w)));
+    chainBankCache = Array.from(set).filter(w => w.length >= CHAIN_MIN);
+    return chainBankCache;
+}
+function chainCheck(words, raw) {
+    const w = normLetters(raw);
+    if (w.length < CHAIN_MIN) return { ok: false, msg: 'La palabra tiene que tener al menos ' + CHAIN_MIN + ' letras.' };
+    if (w.length > 20) return { ok: false, msg: 'Palabra demasiado larga.' };
+    if (words.length && w[0] !== words[words.length - 1].slice(-1)) return { ok: false, msg: 'Tiene que empezar por la letra ' + words[words.length - 1].slice(-1) + '.' };
+    if (words.indexOf(w) !== -1) return { ok: false, msg: 'Esa palabra ya se ha dicho.' };
+    if (hasProfanity(String(raw))) return { ok: false, msg: 'Esa palabra no está permitida.' };
+    return { ok: true, word: w };
+}
+function chainAiWord(words, level) {
+    const need = words.length ? words[words.length - 1].slice(-1) : '';
+    const opts = chainBank().filter(w => (!need || w[0] === need) && words.indexOf(w) === -1);
+    if (!opts.length) return null;
+    if (Math.random() < ({ easy: 0.25, normal: 0.08, hard: 0 }[level] || 0)) return null;
+    return pickOne(opts);
+}
+async function playChain(msgId, raw) {
+    const m = findGameMsg(msgId, 'chain'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid;
+    if (g.status !== 'playing' || g.turn !== me || (me !== g.a && me !== g.b)) return;
+    const words = Array.isArray(g.words) ? g.words : [];
+    const chk = chainCheck(words, raw);
+    if (!chk.ok) { showToast(chk.msg, 2500); return; }
+    await updateGameFields(msgId, { 'game.words': words.concat([chk.word]), 'game.turn': me === g.a ? g.b : g.a });
+}
+async function giveUpChain(msgId) {
+    const m = findGameMsg(msgId, 'chain'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid;
+    if (g.status !== 'playing' || g.turn !== me) return;
+    await updateGameFields(msgId, { 'game.status': 'over', 'game.loser': me });
+}
+
+// ───── Pares o nones ─────
+function pnResult(fa, fb, pickA) {
+    const sum = Number(fa) + Number(fb), even = sum % 2 === 0;
+    return { sum: sum, par: even, aWins: (pickA === 'par') === even };
+}
+async function playPn(msgId, n) {
+    const m = findGameMsg(msgId, 'pn'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid;
+    if (g.status !== 'playing' || (me !== g.a && me !== g.b) || !(n >= 0 && n <= 5)) return;
+    const fing = g.fingers || {}; if (fing[me] !== undefined) return;
+    const other = me === g.a ? g.b : g.a;
+    const f = { ['game.fingers.' + me]: n };
+    if (fing[other] !== undefined) {
+        const fa = me === g.a ? n : fing[g.a], fb = me === g.b ? n : fing[g.b];
+        const r = pnResult(fa, fb, g.pickA);
+        f['game.status'] = 'done'; f['game.winner'] = r.aWins ? g.a : g.b;
+    }
+    await updateGameFields(msgId, f);
+}
+
+// ───── Cara o cruz y dados ─────
+function coinRoll(mode) {
+    if (mode === 'd1') return [1 + ranInt(6)];
+    if (mode === 'd2') return [1 + ranInt(6), 1 + ranInt(6)];
+    return [ranInt(2)];
+}
+const DICE_FACES = ['', '⚀', '⚁', '⚂', '⚃', '⚄', '⚅'];
+function coinFace(mode, res) {
+    if (mode === 'coin') return { big: res[0] === 0 ? '🙂' : '⚜️', text: res[0] === 0 ? 'CARA' : 'CRUZ' };
+    return { big: res.map(n => DICE_FACES[n]).join(' '), text: res.join(' + ') + (res.length > 1 ? ' = ' + (res[0] + res[1]) : '') };
+}
+const coinSeen = new Set();
+function coinUi(container, mode, res, animate) {
+    const f = coinFace(mode, res);
+    const big = mkEl('div', 'coin-big' + (animate ? ' spin' : ''), f.big);
+    container.appendChild(big);
+    container.appendChild(mkEl('div', 'coin-text', f.text));
+}
+function renderCoinSetup(body, title) {
+    title.textContent = '🪙 Cara o cruz y dados';
+    const box = mkEl('div', 'game-choices');
+    [['coin', '🪙', 'Cara o cruz'], ['d1', '🎲', 'Un dado'], ['d2', '🎲', 'Dos dados']].forEach(([k, ic, t]) => {
+        const b = mkEl('button', 'game-choice coin-choice'); b.type = 'button'; b.dataset.mode = k;
+        b.appendChild(mkEl('span', 'gc-icon', ic)); b.appendChild(document.createTextNode(' ' + t));
+        b.addEventListener('click', () => createGame('coin', { mode: k }));
+        box.appendChild(b);
+    });
+    const back = mkEl('button', 'game-back'); back.type = 'button'; back.textContent = '← Atrás';
+    back.addEventListener('click', () => { gameMenu.step = 'mode'; renderGameMenu(); });
+    box.appendChild(back); body.appendChild(box);
+}
+function renderPnSetup(body, title) {
+    title.textContent = '✌️ Pares o nones';
+    const box = mkEl('div', 'game-choices');
+    box.appendChild(mkEl('div', 'game-mode-note', '¿Qué eliges? Tu amigo tendrá lo contrario.'));
+    [['par', '✌️', 'Pares'], ['non', '☝️', 'Nones']].forEach(([k, ic, t]) => {
+        const b = mkEl('button', 'game-choice pn-choice'); b.type = 'button'; b.dataset.pick = k;
+        b.appendChild(mkEl('span', 'gc-icon', ic)); b.appendChild(document.createTextNode(' ' + t));
+        b.addEventListener('click', () => createGame('pn', { pick: k }));
+        box.appendChild(b);
+    });
+    const back = mkEl('button', 'game-back'); back.type = 'button'; back.textContent = '← Atrás';
+    back.addEventListener('click', () => { gameMenu.step = 'mode'; renderGameMenu(); });
+    box.appendChild(back); body.appendChild(box);
+}
+
+// ───── Quién es quién ─────
+const QQ_CHARS = [
+    { n: 'Ana', e: '👩‍🦰', t: ['chica', 'pelirrojo'] }, { n: 'Beto', e: '👨‍🦰', t: ['chico', 'pelirrojo'] },
+    { n: 'Carla', e: '👱‍♀️', t: ['chica', 'rubio'] }, { n: 'Dani', e: '👱‍♂️', t: ['chico', 'rubio'] },
+    { n: 'Eva', e: '👩‍🦱', t: ['chica', 'rizado'] }, { n: 'Fran', e: '👨‍🦱', t: ['chico', 'rizado'] },
+    { n: 'Gema', e: '👵', t: ['chica', 'blanco', 'mayor'] }, { n: 'Hugo', e: '👴', t: ['chico', 'blanco', 'mayor'] },
+    { n: 'Iris', e: '👩‍🦲', t: ['chica', 'calvo'] }, { n: 'Juan', e: '👨‍🦲', t: ['chico', 'calvo'] },
+    { n: 'Kiko', e: '🧔', t: ['chico', 'barba'] }, { n: 'Pepe', e: '🤓', t: ['chico', 'gafas'] },
+    { n: 'Rosa', e: '😎', t: ['chica', 'gafas'] }, { n: 'Tomás', e: '🤠', t: ['chico', 'sombrero'] },
+    { n: 'Vera', e: '👷‍♀️', t: ['chica', 'sombrero'] }, { n: 'Marcos', e: '👨', t: ['chico'] }
+];
+const QQ_Q = [
+    ['chico', '¿Es un chico?'], ['chica', '¿Es una chica?'], ['rubio', '¿Tiene el pelo rubio?'], ['pelirrojo', '¿Tiene el pelo rojo?'],
+    ['rizado', '¿Tiene el pelo rizado?'], ['blanco', '¿Tiene el pelo blanco?'], ['calvo', '¿Es calvo o calva?'], ['barba', '¿Tiene barba?'],
+    ['gafas', '¿Lleva gafas?'], ['sombrero', '¿Lleva sombrero o casco?'], ['mayor', '¿Es mayor?']
+];
+function qqAnswer(secretIdx, qi) { return QQ_CHARS[secretIdx].t.indexOf(QQ_Q[qi][0]) !== -1 ? 1 : 0; }
+function qqCandidates(log) { return QQ_CHARS.map((c, i) => i).filter(i => log.every(e => qqAnswer(i, e.q) === e.r)); }
+function qqAiQuestion(cands, asked) {
+    let best = -1, bestScore = 1e9;
+    QQ_Q.forEach((q, qi) => {
+        if (asked.indexOf(qi) !== -1) return;
+        const yes = cands.filter(i => qqAnswer(i, qi) === 1).length;
+        if (yes === 0 || yes === cands.length) return;
+        const sc = Math.abs(cands.length / 2 - yes);
+        if (sc < bestScore) { bestScore = sc; best = qi; }
+    });
+    return best;
+}
+function qqCrossKey(id) { return 'chatsek-qqx-' + id; }
+function qqLoadCross(id) { try { return new Set(JSON.parse(localStorage.getItem(qqCrossKey(id)) || '[]')); } catch (e) { return new Set(); } }
+function qqSaveCross(id, set) { try { localStorage.setItem(qqCrossKey(id), JSON.stringify(Array.from(set))); } catch (e) { } }
+// c: { phase, mySecret, log:[{who,q,r}], crossed:Set, ui:{mode,pending}, canAct, canPick, interactive, onPick, onAsk, onGuess, onCross, rerender }
+function qqView(container, c) {
+    const ui = c.ui;
+    if (c.phase !== 'pick' && c.mySecret >= 0) container.appendChild(mkEl('div', 'qq-mine', 'Tu personaje: ' + QQ_CHARS[c.mySecret].e + ' ' + QQ_CHARS[c.mySecret].n));
+    if (c.phase === 'pick') container.appendChild(mkEl('div', 'game-mode-note', c.mySecret >= 0 ? '✅ Ya has elegido. Esperando al otro jugador…' : (c.canPick ? 'Toca tu personaje secreto y confírmalo.' : 'Pulsa «Pantalla completa» para elegir tu personaje.')));
+    const grid = mkEl('div', 'qq-grid');
+    QQ_CHARS.forEach((ch, i) => {
+        const crossed = c.crossed.has(i) && c.phase !== 'pick';
+        const b = mkEl('button', 'qq-char' + (crossed ? ' crossed' : '') + (ui.pending === i ? ' sel' : '') + (c.mySecret === i ? ' mine' : ''));
+        b.type = 'button'; b.dataset.i = String(i);
+        b.appendChild(mkEl('span', 'qq-e', ch.e)); b.appendChild(mkEl('span', 'qq-n', ch.n));
+        b.disabled = !c.interactive;
+        b.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (c.phase === 'pick') { if (c.canPick) { ui.pending = i; c.rerender(); } return; }
+            if (ui.mode === 'guess') { ui.pending = i; c.rerender(); return; }
+            if (c.crossed.has(i)) c.crossed.delete(i); else c.crossed.add(i);
+            c.onCross(); c.rerender();
+        });
+        grid.appendChild(b);
+    });
+    container.appendChild(grid);
+    if (c.phase === 'pick' && c.canPick && ui.pending >= 0) {
+        const ok = mkEl('button', 'btn-login qq-confirm', '✅ Este es mi personaje: ' + QQ_CHARS[ui.pending].n); ok.type = 'button';
+        ok.addEventListener('click', (e) => { e.stopPropagation(); const i = ui.pending; ui.pending = -1; c.onPick(i); });
+        container.appendChild(ok);
+    }
+    if (c.phase === 'play' && c.interactive && c.canAct) {
+        if (ui.mode === 'guess') {
+            container.appendChild(mkEl('div', 'game-mode-note', '🎯 Toca el personaje que crees que es. ¡Si fallas, pierdes!'));
+            if (ui.pending >= 0) {
+                const ok = mkEl('button', 'btn-login qq-confirm', '🎯 ¡Es ' + QQ_CHARS[ui.pending].n + '!'); ok.type = 'button';
+                ok.addEventListener('click', (e) => { e.stopPropagation(); const i = ui.pending; ui.mode = 'ask'; ui.pending = -1; c.onGuess(i); });
+                container.appendChild(ok);
+            }
+            const cancel = mkEl('button', 'game-back', '← Mejor pregunto'); cancel.type = 'button';
+            cancel.addEventListener('click', (e) => { e.stopPropagation(); ui.mode = 'ask'; ui.pending = -1; c.rerender(); });
+            container.appendChild(cancel);
+        } else {
+            const asked = c.log.filter(e => e.who === 'me').map(e => e.q);
+            const qs = mkEl('div', 'qq-qs');
+            QQ_Q.forEach((q, qi) => {
+                const b = mkEl('button', 'qq-q', q[1]); b.type = 'button'; b.dataset.q = String(qi); b.disabled = asked.indexOf(qi) !== -1;
+                b.addEventListener('click', (e) => { e.stopPropagation(); c.onAsk(qi); });
+                qs.appendChild(b);
+            });
+            container.appendChild(qs);
+            const g = mkEl('button', 'game-rematch qq-guess', '🎯 Quiero adivinar'); g.type = 'button';
+            g.addEventListener('click', (e) => { e.stopPropagation(); ui.mode = 'guess'; ui.pending = -1; c.rerender(); });
+            container.appendChild(g);
+        }
+    }
+    if (c.log.length) {
+        const list = mkEl('div', 'qq-log');
+        c.log.slice(-6).forEach(e => list.appendChild(mkEl('div', 'qq-log-row ' + e.who, (e.who === 'me' ? 'Tú' : 'Rival') + ': ' + QQ_Q[e.q][1] + '  →  ' + (e.r ? '✅ Sí' : '❌ No'))));
+        container.appendChild(list);
+    }
+}
+async function playQqPick(msgId, idx) {
+    const m = findGameMsg(msgId, 'qq'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid, sec = g.sec || {};
+    if (g.status !== 'pick' || (me !== g.a && me !== g.b) || sec[me] !== undefined || !(idx >= 0 && idx < QQ_CHARS.length)) return;
+    const other = me === g.a ? g.b : g.a;
+    const f = { ['game.sec.' + me]: idx };
+    if (sec[other] !== undefined) f['game.status'] = 'playing';
+    await updateGameFields(msgId, f);
+}
+async function playQqAsk(msgId, qi) {
+    const m = findGameMsg(msgId, 'qq'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid, other = me === g.a ? g.b : g.a, sec = g.sec || {};
+    if (g.status !== 'playing' || g.turn !== me || sec[other] === undefined || !(qi >= 0 && qi < QQ_Q.length)) return;
+    const log = Array.isArray(g.log) ? g.log : [];
+    if (log.some(e => e.u === me && e.q === qi)) return;
+    await updateGameFields(msgId, { 'game.log': log.concat([{ u: me, q: qi, r: qqAnswer(sec[other], qi) }]), 'game.turn': other });
+}
+async function playQqGuess(msgId, ci) {
+    const m = findGameMsg(msgId, 'qq'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid, other = me === g.a ? g.b : g.a, sec = g.sec || {};
+    if (g.status !== 'playing' || g.turn !== me || sec[other] === undefined) return;
+    await updateGameFields(msgId, { 'game.status': 'won', 'game.winner': sec[other] === ci ? me : other });
+}
+
+// ───── Verdad, reto y Mata-Salva-Besa-Casa ─────
+const TOD_TRUTHS = [
+    '¿Quién te gusta de tu clase? (si no, di «nadie»)', '¿Cuál ha sido tu momento más vergonzoso?', '¿Cuál es tu mayor mentira?',
+    '¿Has copiado alguna vez en un examen?', '¿Qué es lo que más miedo te da?', '¿Qué es lo más raro que has comido?',
+    '¿Has llorado alguna vez por una película? ¿Cuál?', '¿Qué secreto pequeño no le has contado a nadie?', '¿Qué es lo peor que has hecho y nadie se enteró?',
+    '¿Qué apodo te da más rabia?', '¿Has fingido estar enfermo para no ir al cole?', '¿Qué es lo más gracioso que has hecho para que alguien se riese?',
+    '¿Qué cosa de ti te da más vergüenza?', '¿A qué famoso te gustaría conocer y qué le dirías?', '¿Cuál es el peor regalo que te han hecho?',
+    '¿Has roto algo y has echado la culpa a otro?', '¿Cuál es tu mayor manía?', '¿Qué es lo más atrevido que has hecho?',
+    '¿Te has quedado alguna vez encerrado en algún sitio?', '¿Qué es lo que más te cuesta decir «lo siento»?', '¿Con qué personaje de dibujos te identificas y por qué?',
+    '¿Cuál es el chiste más malo que sabes?', '¿Qué es lo primero que harías si fueses invisible un día?', '¿Has hablado alguna vez solo en voz alta? ¿Qué decías?',
+    '¿Qué es lo que más envidia te da de un amigo?', '¿Qué mensaje has enviado por error a la persona equivocada?', '¿Cuál es tu cantante o grupo favorito del que te da vergüenza hablar?',
+    '¿Cuál es la última mentira que dijiste?', '¿Qué es lo más embarazoso que te ha pasado delante de toda la clase?', '¿Te has hecho pis alguna vez en un sitio raro?'
+];
+const TOD_DARES = [
+    'Escribe tu próximo mensaje solo con emojis.', 'Cuenta el peor chiste que sepas.', 'Manda una nota de voz imitando a un animal.',
+    'Manda una nota de voz cantando el estribillo de una canción.', 'Escribe cinco cosas buenas de tu amigo.', 'Di un trabalenguas tres veces seguidas (en nota de voz).',
+    'Habla con voz de robot durante los próximos tres mensajes.', 'Haz una nota de voz diciendo «hola» de la forma más graciosa que puedas.',
+    'Escribe un mensaje con los ojos cerrados y envíalo tal cual sale.', 'Inventa una palabra nueva y explica qué significa.', 'Escribe un poema de dos líneas sobre tu amigo.',
+    'Imita a un profesor o a un youtuber en una nota de voz.', 'Manda tu mejor cara de susto con emojis (sin repetir).', 'Cuenta un cuento de tres frases.',
+    'Escribe tu nombre con la mano que no usas y cuéntanos qué tal ha salido.', 'Di el abecedario al revés (en nota de voz).', 'Describe tu día con solo cinco palabras.',
+    'Haz una nota de voz contando tu sueño más raro.', 'Escribe tres mensajes seguidos sin usar la letra «a».', 'Pon un apodo gracioso a tu amigo durante el resto del día.',
+    'Cuenta hasta 20 en otro idioma (en nota de voz).', 'Escribe una frase sin vocales y que tu amigo la adivine.', 'Dile a tu amigo un piropo muy exagerado.',
+    'Haz tu mejor imitación de un personaje de dibujos en nota de voz.', 'Escribe una adivinanza y que tu amigo la resuelva.', 'Describe tu comida favorita sin decir su nombre.',
+    'Manda un mensaje diciendo algo muy dramático sobre una tontería.', 'Haz una nota de voz riéndote de la forma más rara posible.', 'Cuenta qué harías con un millón de euros en 10 segundos de audio.',
+    'Di tres cosas que no se te dan nada bien.'
+];
+const MSKB_NAMES = ['Spider-Man', 'Elsa', 'Shrek', 'Messi', 'Cristiano Ronaldo', 'Batman', 'Pikachu', 'Mario', 'Bob Esponja', 'Harry Potter', 'Darth Vader', 'Peppa Pig', 'Ladybug', 'Goku', 'Iron Man', 'Sonic', 'Gru', 'Buzz Lightyear', 'Woody', 'Un minion', 'Mickey Mouse', 'Homer Simpson', 'Dora la exploradora', 'Mario Bros Luigi', 'Elmo', 'Wonder Woman', 'Hulk', 'Superman', 'Rapunzel', 'Simba', 'Olaf', 'Baby Yoda', 'Chuck Norris', 'La Patrulla Canina (Chase)', 'Stitch', 'Minecraft Steve', 'Creeper', 'Mr. Bean', 'Capitán América', 'Bugs Bunny'];
+const MSKB_ACTIONS = ['☠️ Matar', '🛟 Salvar', '💋 Besar', '💍 Casar'];
+function todNewCard(t) {
+    if (t === 'v') return { t: 'v', i: ranInt(TOD_TRUTHS.length) };
+    if (t === 'r') return { t: 'r', i: ranInt(TOD_DARES.length) };
+    return { t: 'm', items: pickN(MSKB_NAMES.length, 4), pick: '' };
+}
+// card; canDo: el jugador puede actuar; assign: array de 4 (acción por personaje o -1)
+function todCardUi(container, card, canDo, assign, onAssign, rerender) {
+    const head = card.t === 'v' ? '🔍 VERDAD' : (card.t === 'r' ? '💪 RETO' : '💘 MATA, SALVA, BESA O CASA');
+    container.appendChild(mkEl('div', 'tod-head', head));
+    if (card.t !== 'm') { container.appendChild(mkEl('div', 'tod-text', card.t === 'v' ? TOD_TRUTHS[card.i] : TOD_DARES[card.i])); return; }
+    const done = !!card.pick;
+    const pickArr = done ? card.pick.split('').map(Number) : assign;
+    container.appendChild(mkEl('div', 'game-mode-note', done ? 'Esta es su elección:' : (canDo ? 'Asigna una acción a cada personaje (sin repetir).' : 'Está eligiendo…')));
+    card.items.forEach((nameIdx, k) => {
+        const row = mkEl('div', 'mskb-row');
+        row.appendChild(mkEl('div', 'mskb-name', MSKB_NAMES[nameIdx]));
+        const acts = mkEl('div', 'mskb-acts');
+        MSKB_ACTIONS.forEach((a, ai) => {
+            const used = pickArr.indexOf(ai) !== -1 && pickArr[k] !== ai;
+            const b = mkEl('button', 'mskb-act' + (pickArr[k] === ai ? ' sel' : ''), a); b.type = 'button'; b.dataset.k = String(k); b.dataset.a = String(ai);
+            b.disabled = done || !canDo || used;
+            b.addEventListener('click', (e) => { e.stopPropagation(); onAssign(k, ai); });
+            acts.appendChild(b);
+        });
+        row.appendChild(acts); container.appendChild(row);
+    });
+}
+async function playTodChoose(msgId, t) {
+    const m = findGameMsg(msgId, 'tod'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid;
+    if (g.turn !== me || g.card || ['v', 'r', 'm'].indexOf(t) === -1) return;
+    await updateGameFields(msgId, { 'game.card': todNewCard(t) });
+}
+async function playTodPick(msgId, pickStr) {
+    const m = findGameMsg(msgId, 'tod'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid;
+    if (g.turn !== me || !g.card || g.card.t !== 'm' || g.card.pick || !/^[0-3]{4}$/.test(pickStr) || new Set(pickStr.split('')).size !== 4) return;
+    await updateGameFields(msgId, { 'game.card.pick': pickStr });
+}
+async function playTodNext(msgId) {
+    const m = findGameMsg(msgId, 'tod'); if (!m) return;
+    const g = m.game, me = auth.currentUser.uid;
+    if (g.turn !== me || !g.card) return;
+    await updateGameFields(msgId, { 'game.card': null, 'game.turn': me === g.a ? g.b : g.a, 'game.done': (g.done || 0) + 1 });
+}
+
+// ───── Crear juegos, revancha y cajas del chat ─────
+function makeGame427(kind, opts, me, other) {
+    opts = opts || {};
+    if (kind === 'fleet') return { text: '🎮 Hundir la flota', game: { kind: 'fleet', a: me, b: other, fa: flNewFleet(), fb: flNewFleet(), sa: emptyStr(64), sb: emptyStr(64), turn: me, status: 'playing', winner: '' } };
+    if (kind === 'chk') return { text: '🎮 Damas', game: { kind: 'chk', a: me, b: other, board: ckInit(), turn: me, status: 'playing', winner: '' } };
+    if (kind === 'dom') { const d = domDeal(me, other); return { text: '🎮 Dominó', game: { kind: 'dom', a: me, b: other, ha: d.ha, hb: d.hb, pile: d.pile, board: [], turn: d.starter, passes: 0, status: 'playing', winner: '' } }; }
+    if (kind === 'chain') return { text: '🎮 Conecta palabras', game: { kind: 'chain', a: me, b: other, words: [], turn: me, status: 'playing', loser: '' } };
+    if (kind === 'pn') return { text: '🎮 Pares o nones', game: { kind: 'pn', a: me, b: other, pickA: opts.pick === 'non' ? 'non' : 'par', fingers: {}, status: 'playing', winner: '' } };
+    if (kind === 'coin') { const mode = ['coin', 'd1', 'd2'].indexOf(opts.mode) !== -1 ? opts.mode : 'coin'; return { text: mode === 'coin' ? '🪙 Cara o cruz' : '🎲 Dados', game: { kind: 'coin', mode: mode, res: coinRoll(mode), by: me } }; }
+    if (kind === 'qq') return { text: '🎮 Quién es quién', game: { kind: 'qq', a: me, b: other, sec: {}, log: [], turn: me, status: 'pick', winner: '' } };
+    if (kind === 'tod') return { text: '🎮 Verdad, reto y más', game: { kind: 'tod', a: me, b: other, turn: me, card: null, done: 0 } };
+    return null;
+}
+function gameRematch427(msg) {
+    const g = msg.game, me = auth.currentUser.uid;
+    let ng = null;
+    if (g.kind === 'coin') ng = makeGame427('coin', { mode: g.mode }, me, me === g.by ? '' : g.by);
+    else if (g.kind === 'pn') ng = makeGame427('pn', { pick: g.pickA === 'par' ? 'non' : 'par' }, g.b, g.a);
+    else ng = makeGame427(g.kind, {}, g.b, g.a);
+    if (ng) return sendMessage(ng.text, 'game', false, { game: ng.game });
+}
+function gameWinnerLine(g, me, winner) {
+    if (!winner) return '🤝 Empate';
+    return winner === me ? '🎉 ¡Ganaste!' : '😅 Ganó ' + nameOfUid(winner);
+}
+function buildGameBox427(box, msg) {
+    const g = msg.game, me = auth.currentUser.uid, full = box.dataset.full === '1';
+    const key = g.kind + ':' + msg.id;
+    const rerender = () => buildGameBox(box, msg);
+    const isP = me === g.a || me === g.b;
+    const other = me === g.a ? g.b : g.a;
+    if (g.kind === 'fleet') {
+        const my = me === g.a ? 'a' : 'b', op = my === 'a' ? 'b' : 'a';
+        const myTurn = g.status === 'playing' && g.turn === me && isP;
+        box.appendChild(mkEl('div', 'game-title', '🚢 Hundir la flota'));
+        const left = FL_SHIPS.filter((l, k) => !flShipSunk(g['f' + op], g['s' + my], String(k + 1))).length;
+        box.appendChild(mkEl('div', 'game-players', 'Barcos enemigos que quedan: ' + left + ' · tuyos: ' + FL_SHIPS.filter((l, k) => !flShipSunk(g['f' + my], g['s' + op], String(k + 1))).length));
+        flBoard(box, '🎯 Mar enemigo' + (myTurn ? ' — ¡dispara!' : ''), g['f' + op], g['s' + my], false, myTurn ? (i) => playFleet(msg.id, i) : null);
+        flBoard(box, '🌊 Tu mar', g['f' + my], g['s' + op], true, null);
+        let st = g.status === 'playing' ? (myTurn ? '👉 Tu turno' : '⏳ Turno de ' + nameOfUid(g.turn)) : (g.winner === me ? '🎉 ¡Ganaste!' : '😅 Ganó ' + nameOfUid(g.winner));
+        box.appendChild(mkEl('div', 'game-status', st));
+        trackGameResult(msg, g.status === 'playing' ? 'playing' : 'finished', g.status === 'playing' ? '' : g.winner);
+        if (g.status !== 'playing') box.appendChild(rematchBtn(msg));
+        return;
+    }
+    if (g.kind === 'chk') {
+        const flip = me === g.b, side = me === g.a ? 'r' : 'b';
+        const ui = ui427[key] = ui427[key] || { sel: -1 };
+        const myTurn = g.status === 'playing' && g.turn === me && isP;
+        const moves = myTurn ? ckMoves(g.board, side) : [];
+        const targets = ui.sel >= 0 ? moves.filter(m => m.from === ui.sel).map(m => m.to) : [];
+        box.appendChild(mkEl('div', 'game-title', '⚫ Damas'));
+        box.appendChild(mkEl('div', 'game-players', nameOfUid(g.a) + ' (rojas) · ' + nameOfUid(g.b) + ' (negras)'));
+        ckBoardUi(box, g.board, flip, ui.sel, targets, (i) => {
+            if (!myTurn) return;
+            if (targets.indexOf(i) !== -1) { const from = ui.sel; ui.sel = -1; playChk(msg.id, from, i); return; }
+            ui.sel = moves.some(m => m.from === i) ? i : -1; rerender();
+        });
+        let st = g.status === 'playing' ? (myTurn ? (moves.some(m => m.caps.length) ? '👉 Tu turno (¡hay que comer!)' : '👉 Tu turno') : '⏳ Turno de ' + nameOfUid(g.turn)) : (g.winner === me ? '🎉 ¡Ganaste!' : '😅 Ganó ' + nameOfUid(g.winner));
+        box.appendChild(mkEl('div', 'game-status', st));
+        trackGameResult(msg, g.status === 'playing' ? 'playing' : 'finished', g.status === 'playing' ? '' : g.winner);
+        if (g.status !== 'playing') box.appendChild(rematchBtn(msg));
+        return;
+    }
+    if (g.kind === 'dom') {
+        const my = me === g.a ? 'a' : 'b', op = my === 'a' ? 'b' : 'a';
+        const ui = ui427[key] = ui427[key] || { sel: null };
+        const myTurn = g.status === 'playing' && g.turn === me && isP;
+        const hand = g['h' + my] || [], board = g.board || [], ends = domEnds(board);
+        const canMove = hand.some(id => domSides(id, ends).length);
+        box.appendChild(mkEl('div', 'game-title', '🎴 Dominó'));
+        box.appendChild(mkEl('div', 'game-players', nameOfUid(other) + ' tiene ' + (g['h' + op] || []).length + ' fichas · quedan ' + (g.pile || []).length + ' para robar'));
+        domBoardUi(box, board);
+        if (isP) domHandUi(box, hand, board, myTurn, ui.sel, (id) => { ui.sel = id; rerender(); }, (id, side) => { ui.sel = null; playDom(msg.id, id, side); });
+        if (myTurn && !canMove) {
+            const b = mkEl('button', 'btn-login dom-draw', (g.pile || []).length ? '🎴 No tienes ficha: robar' : '⏭ No tienes ficha: pasar'); b.type = 'button';
+            b.addEventListener('click', (e) => { e.stopPropagation(); if ((g.pile || []).length) drawDom(msg.id); else passDom(msg.id); });
+            box.appendChild(b);
+        }
+        let st;
+        if (g.status === 'playing') st = myTurn ? (canMove ? '👉 Tu turno' : '👉 Tu turno: no puedes colocar') : '⏳ Turno de ' + nameOfUid(g.turn);
+        else st = g.status === 'draw' ? '🤝 Empate' : (g.winner === me ? '🎉 ¡Ganaste!' : '😅 Ganó ' + nameOfUid(g.winner));
+        box.appendChild(mkEl('div', 'game-status', st));
+        trackGameResult(msg, g.status === 'playing' ? 'playing' : 'finished', g.status === 'won' ? g.winner : '');
+        if (g.status !== 'playing') box.appendChild(rematchBtn(msg));
+        return;
+    }
+    if (g.kind === 'chain') {
+        const words = Array.isArray(g.words) ? g.words : [];
+        const myTurn = g.status === 'playing' && g.turn === me && isP;
+        box.appendChild(mkEl('div', 'game-title', '🔗 Conecta palabras'));
+        box.appendChild(mkEl('div', 'game-players', 'Di una palabra que empiece por la última letra de la anterior'));
+        const list = mkEl('div', 'chain-list');
+        words.slice(-6).forEach((w, i) => list.appendChild(mkEl('span', 'chain-word', w)));
+        if (!words.length) list.appendChild(mkEl('span', 'chain-word', '(¡empieza con cualquier palabra!)'));
+        box.appendChild(list);
+        if (g.status === 'playing') box.appendChild(mkEl('div', 'chain-need', words.length ? 'Tiene que empezar por: ' + words[words.length - 1].slice(-1) : 'Cualquier letra'));
+        if (myTurn) {
+            if (full) {
+                const row = mkEl('div', 'guess-input-row');
+                const inp = mkEl('input', 'draw-guess-input'); inp.type = 'text'; inp.maxLength = 20; inp.placeholder = 'Tu palabra'; inp.autocomplete = 'off';
+                const go = mkEl('button', 'guess-go', 'Enviar'); go.type = 'button';
+                const send = () => { if (inp.value.trim()) playChain(msg.id, inp.value); };
+                go.addEventListener('click', (e) => { e.stopPropagation(); send(); });
+                inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); send(); } });
+                row.appendChild(inp); row.appendChild(go); box.appendChild(row);
+                const giveUp = mkEl('button', 'game-back', '🏳️ Me rindo'); giveUp.type = 'button';
+                giveUp.addEventListener('click', (e) => { e.stopPropagation(); giveUpChain(msg.id); });
+                box.appendChild(giveUp);
+            } else box.appendChild(mkEl('div', 'game-mode-note', 'Pulsa «Pantalla completa» para escribir tu palabra.'));
+        }
+        let st;
+        if (g.status === 'playing') st = myTurn ? '👉 Tu turno' : '⏳ Turno de ' + nameOfUid(g.turn);
+        else st = g.loser === me ? '😅 Te has rendido: gana ' + nameOfUid(other) : '🎉 ¡Ganaste! ' + nameOfUid(g.loser) + ' se ha rendido';
+        box.appendChild(mkEl('div', 'game-status', st));
+        trackGameResult(msg, g.status === 'playing' ? 'playing' : 'finished', g.status === 'playing' ? '' : (g.loser === me ? '' : me));
+        if (g.status !== 'playing') box.appendChild(rematchBtn(msg));
+        return;
+    }
+    if (g.kind === 'pn') {
+        const fing = g.fingers || {}, pickB = g.pickA === 'par' ? 'non' : 'par';
+        const nm = (p) => p === 'par' ? 'Pares' : 'Nones';
+        box.appendChild(mkEl('div', 'game-title', '✌️ Pares o nones'));
+        box.appendChild(mkEl('div', 'game-players', nameOfUid(g.a) + ': ' + nm(g.pickA) + '  ·  ' + nameOfUid(g.b) + ': ' + nm(pickB)));
+        if (g.status === 'playing' && isP) {
+            if (fing[me] === undefined) {
+                box.appendChild(mkEl('div', 'game-mode-note', '¿Cuántos dedos sacas?'));
+                const row = mkEl('div', 'pn-row');
+                for (let n = 0; n <= 5; n++) { const b = mkEl('button', 'pn-btn', ['✊', '☝️', '✌️', '🤟', '🖖', '🖐️'][n] + ' ' + n); b.type = 'button'; b.dataset.n = String(n); b.addEventListener('click', (e) => { e.stopPropagation(); playPn(msg.id, n); }); row.appendChild(b); }
+                box.appendChild(row);
+            } else box.appendChild(mkEl('div', 'game-status', '✅ Has sacado ' + fing[me] + '. ⏳ Esperando a ' + nameOfUid(other) + '…'));
+        } else if (g.status === 'done') {
+            const r = pnResult(fing[g.a], fing[g.b], g.pickA);
+            box.appendChild(mkEl('div', 'pn-result', fing[g.a] + ' + ' + fing[g.b] + ' = ' + r.sum + '  →  ' + (r.par ? 'PARES' : 'NONES')));
+            box.appendChild(mkEl('div', 'game-status', g.winner === me ? '🎉 ¡Ganaste!' : '😅 Ganó ' + nameOfUid(g.winner)));
+            trackGameResult(msg, 'finished', g.winner);
+            box.appendChild(rematchBtn(msg, '🔁 Otra vez'));
+            return;
+        }
+        trackGameResult(msg, 'playing', '');
+        return;
+    }
+    if (g.kind === 'coin') {
+        box.appendChild(mkEl('div', 'game-title', g.mode === 'coin' ? '🪙 Cara o cruz' : (g.mode === 'd1' ? '🎲 Un dado' : '🎲 Dos dados')));
+        const animate = !coinSeen.has(msg.id); coinSeen.add(msg.id);
+        coinUi(box, g.mode, g.res, animate);
+        box.appendChild(mkEl('div', 'game-players', 'Lanzado por ' + (g.by === me ? 'ti' : nameOfUid(g.by))));
+        box.appendChild(rematchBtn(msg, '🔁 Lanzar otra vez'));
+        return;
+    }
+    if (g.kind === 'qq') {
+        const ui = ui427[key] = ui427[key] || { mode: 'ask', pending: -1 };
+        const sec = g.sec || {}, log = Array.isArray(g.log) ? g.log : [];
+        box.appendChild(mkEl('div', 'game-title', '🕵️ Quién es quién'));
+        box.appendChild(mkEl('div', 'game-players', nameOfUid(g.a) + '  contra  ' + nameOfUid(g.b)));
+        const phase = g.status === 'pick' ? 'pick' : (g.status === 'playing' ? 'play' : 'over');
+        const crossed = qqLoadCross(msg.id);
+        qqView(box, {
+            phase: phase, mySecret: sec[me] !== undefined ? sec[me] : -1, ui: ui, crossed: crossed,
+            log: log.map(e => ({ who: e.u === me ? 'me' : 'opp', q: e.q, r: e.r })),
+            canPick: full && isP && g.status === 'pick' && sec[me] === undefined,
+            canAct: g.status === 'playing' && g.turn === me && isP, interactive: full && isP && g.status !== 'won',
+            onPick: (i) => playQqPick(msg.id, i), onAsk: (qi) => playQqAsk(msg.id, qi), onGuess: (ci) => playQqGuess(msg.id, ci),
+            onCross: () => qqSaveCross(msg.id, crossed), rerender: rerender
+        });
+        let st;
+        if (g.status === 'pick') st = sec[me] === undefined ? '👉 Elige tu personaje secreto' : '⏳ Esperando a ' + nameOfUid(other);
+        else if (g.status === 'playing') st = g.turn === me ? (full ? '👉 Tu turno: pregunta o adivina' : '👉 Tu turno (abre la pantalla completa)') : '⏳ Turno de ' + nameOfUid(g.turn);
+        else st = (g.winner === me ? '🎉 ¡Ganaste! ' : '😅 Ganó ' + nameOfUid(g.winner) + '. ') + 'Su personaje era ' + QQ_CHARS[sec[other]].e + ' ' + QQ_CHARS[sec[other]].n;
+        box.appendChild(mkEl('div', 'game-status', st));
+        trackGameResult(msg, g.status === 'won' ? 'finished' : 'playing', g.status === 'won' ? g.winner : '');
+        if (g.status === 'won') box.appendChild(rematchBtn(msg));
+        return;
+    }
+    if (g.kind === 'tod') {
+        const myTurn = g.turn === me && isP, card = g.card;
+        const ui = ui427[key] = ui427[key] || { assign: [-1, -1, -1, -1], cardKey: '' };
+        box.appendChild(mkEl('div', 'game-title', '🔥 Verdad, reto y más'));
+        box.appendChild(mkEl('div', 'game-players', 'Turno de ' + (g.turn === me ? 'ti' : nameOfUid(g.turn)) + ' · cartas jugadas: ' + (g.done || 0)));
+        if (!card) {
+            if (myTurn) {
+                box.appendChild(mkEl('div', 'game-mode-note', 'Elige qué te toca:'));
+                const row = mkEl('div', 'tod-choices');
+                [['v', '🔍 Verdad'], ['r', '💪 Reto'], ['m', '💘 Mata, salva, besa o casa']].forEach(([t, l]) => {
+                    const b = mkEl('button', 'game-choice tod-choice', l); b.type = 'button'; b.dataset.t = t;
+                    b.addEventListener('click', (e) => { e.stopPropagation(); playTodChoose(msg.id, t); });
+                    row.appendChild(b);
+                });
+                box.appendChild(row);
+            } else box.appendChild(mkEl('div', 'game-status', '⏳ ' + nameOfUid(g.turn) + ' está eligiendo…'));
+            return;
+        }
+        if (ui.cardKey !== (g.done || 0) + ':' + card.t) { ui.cardKey = (g.done || 0) + ':' + card.t; ui.assign = [-1, -1, -1, -1]; }
+        todCardUi(box, card, myTurn, ui.assign, (k, ai) => { ui.assign[k] = ui.assign[k] === ai ? -1 : ai; rerender(); }, rerender);
+        if (myTurn && card.t === 'm' && !card.pick && ui.assign.every(x => x >= 0) && new Set(ui.assign).size === 4) {
+            const ok = mkEl('button', 'btn-login', '✅ Enseñar mi elección'); ok.type = 'button';
+            ok.addEventListener('click', (e) => { e.stopPropagation(); playTodPick(msg.id, ui.assign.join('')); });
+            box.appendChild(ok);
+        }
+        if (myTurn && (card.t !== 'm' || card.pick)) {
+            const next = mkEl('button', 'btn-login tod-next', card.t === 'm' ? '➡️ Siguiente turno' : '✅ Hecho, le toca al otro'); next.type = 'button';
+            next.addEventListener('click', (e) => { e.stopPropagation(); playTodNext(msg.id); });
+            box.appendChild(next);
+        }
+        if (!myTurn) box.appendChild(mkEl('div', 'game-status', '💬 Respondeos en el chat'));
+        else if (card.t !== 'm') box.appendChild(mkEl('div', 'game-mode-note', '💬 Responde o hazlo en el chat y pulsa «Hecho».'));
+        return;
+    }
+}
+
+// ───── Contra la IA / solo ─────
+function localFleet(body, laterRaw) {
+    let gen = 0;
+    const later = (fn, ms) => { const g = gen; laterRaw(() => { if (g === gen) fn(); }, ms); };
+    const lv = levelSelect(() => start());
+    let pf, af, ps, as, turn, over, queue, msg;
+    function start() { gen++; pf = flNewFleet(); af = flNewFleet(); ps = emptyStr(64); as = emptyStr(64); turn = 'me'; over = ''; queue = []; msg = '👉 Empiezas tú: toca el mar enemigo'; draw(); }
+    function draw() {
+        body.innerHTML = ''; body.appendChild(lv.row);
+        const left = FL_SHIPS.filter((l, k) => !flShipSunk(af, ps, String(k + 1))).length;
+        body.appendChild(mkEl('div', 'game-players', 'Barcos enemigos: ' + left + ' · tuyos: ' + FL_SHIPS.filter((l, k) => !flShipSunk(pf, as, String(k + 1))).length));
+        flBoard(body, '🎯 Mar enemigo', af, ps, false, (turn === 'me' && !over) ? shoot : null);
+        flBoard(body, '🌊 Tu mar', pf, as, true, null);
+        body.appendChild(mkEl('div', 'game-status', over === 'me' ? '🎉 ¡Hundiste toda la flota!' : (over === 'ai' ? '😅 La IA hundió tu flota' : msg)));
+        if (over) body.appendChild(playAgainBtn(start));
+    }
+    function shoot(i) {
+        if (turn !== 'me' || over || ps[i] !== '-') return;
+        const r = flShoot(af, ps, i); ps = r.shots;
+        msg = r.sunk ? '💥 ¡Hundido! ⏳ Turno de la IA…' : (r.hit ? '🔥 ¡Tocado! ⏳ Turno de la IA…' : '💧 Agua. ⏳ Turno de la IA…');
+        if (r.win) { over = 'me'; draw(); localWin('fleet'); return; }
+        turn = 'ai'; draw(); later(aiShoot, 700);
+    }
+    function aiShoot() {
+        const lvl = lv.get(); let i = -1;
+        if (lvl !== 'easy') { while (queue.length && i < 0) { const c = queue.shift(); if (as[c] === '-') i = c; } }
+        if (i < 0) {
+            const free = []; for (let k = 0; k < 64; k++) if (as[k] === '-') free.push(k);
+            const par = free.filter(k => (Math.floor(k / 8) + k % 8) % 2 === 0);
+            i = pickOne(lvl === 'hard' && par.length ? par : free);
+        }
+        const r = flShoot(pf, as, i); as = r.shots;
+        if (r.hit && lvl !== 'easy') { const x = i % 8, y = Math.floor(i / 8); [[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]].forEach(p => { if (p[0] >= 0 && p[0] < 8 && p[1] >= 0 && p[1] < 8) queue.push(p[1] * 8 + p[0]); }); }
+        msg = '👉 Tu turno (la IA ' + (r.sunk ? 'ha hundido un barco' : (r.hit ? 'ha tocado un barco' : 'ha fallado')) + ')';
+        if (r.win) { over = 'ai'; draw(); return; }
+        turn = 'me'; draw();
+    }
+    start();
+}
+function localChk(body, laterRaw) {
+    let gen = 0;
+    const later = (fn, ms) => { const g = gen; laterRaw(() => { if (g === gen) fn(); }, ms); };
+    const lv = levelSelect(() => start());
+    let board, turn, over, sel, msg;
+    function start() { gen++; board = ckInit(); turn = 'r'; over = ''; sel = -1; msg = '👉 Empiezas tú (rojas)'; draw(); }
+    function draw() {
+        body.innerHTML = ''; body.appendChild(lv.row);
+        const moves = (turn === 'r' && !over) ? ckMoves(board, 'r') : [];
+        const targets = sel >= 0 ? moves.filter(m => m.from === sel).map(m => m.to) : [];
+        ckBoardUi(body, board, false, sel, targets, (i) => {
+            if (turn !== 'r' || over) return;
+            if (targets.indexOf(i) !== -1) { const mv = moves.find(m => m.from === sel && m.to === i); sel = -1; board = ckApply(board, mv); afterMove('r'); return; }
+            sel = moves.some(m => m.from === i) ? i : -1; draw();
+        });
+        body.appendChild(mkEl('div', 'game-status', over === 'me' ? '🎉 ¡Ganaste!' : (over === 'ai' ? '😅 Ganó la IA' : (turn === 'r' && moves.some(m => m.caps.length) ? '👉 Tu turno (¡hay que comer!)' : msg))));
+        if (over) body.appendChild(playAgainBtn(start));
+    }
+    function afterMove(who) {
+        const opp = who === 'r' ? 'b' : 'r';
+        if (!ckMoves(board, opp).length) { over = who === 'r' ? 'me' : 'ai'; draw(); if (over === 'me') localWin('chk'); return; }
+        turn = opp; msg = turn === 'r' ? '👉 Tu turno' : '🤖 Turno de la IA…'; draw();
+        if (turn === 'b') later(() => { const mv = ckAi(board, 'b', lv.get()); board = ckApply(board, mv); afterMove('b'); }, 650);
+    }
+    start();
+}
+function localDom(body, laterRaw) {
+    let gen = 0;
+    const later = (fn, ms) => { const g = gen; laterRaw(() => { if (g === gen) fn(); }, ms); };
+    const lv = levelSelect(() => start());
+    let hm, ha, pile, board, turn, passes, over, sel, msg;
+    function start() {
+        gen++; const d = domDeal('me', 'ai'); hm = d.ha; ha = d.hb; pile = d.pile; board = []; turn = d.starter; passes = 0; over = ''; sel = null;
+        msg = turn === 'me' ? '👉 Empiezas tú (tienes la ficha más alta)' : '🤖 Empieza la IA (tiene la ficha más alta)'; draw();
+        if (turn === 'ai') later(aiTurn, 800);
+    }
+    function canMove(h) { const e = domEnds(board); return h.some(id => domSides(id, e).length); }
+    function draw() {
+        body.innerHTML = ''; body.appendChild(lv.row);
+        body.appendChild(mkEl('div', 'game-players', 'La IA tiene ' + ha.length + ' fichas · quedan ' + pile.length + ' para robar'));
+        domBoardUi(body, board);
+        domHandUi(body, hm, board, turn === 'me' && !over, sel, (id) => { sel = id; draw(); }, (id, side) => { sel = null; place('me', id, side); });
+        if (turn === 'me' && !over && !canMove(hm)) {
+            const b = mkEl('button', 'btn-login dom-draw', pile.length ? '🎴 No tienes ficha: robar' : '⏭ No tienes ficha: pasar'); b.type = 'button';
+            b.addEventListener('click', () => { if (pile.length) { hm.push(pile.shift()); draw(); } else pass('me'); });
+            body.appendChild(b);
+        }
+        body.appendChild(mkEl('div', 'game-status', over === 'me' ? '🎉 ¡Ganaste!' : over === 'ai' ? '😅 Ganó la IA' : over === 'draw' ? '🤝 Empate' : msg));
+        if (over) body.appendChild(playAgainBtn(start));
+    }
+    function place(who, id, side) {
+        const h = who === 'me' ? hm : ha; h.splice(h.indexOf(id), 1);
+        board = domPlace(board, id, side); passes = 0;
+        if (!h.length) { over = who; draw(); if (who === 'me') localWin('dom'); return; }
+        next(who === 'me' ? 'ai' : 'me');
+    }
+    function pass(who) {
+        passes++;
+        if (passes >= 2) { const pm = domPips(hm), pa = domPips(ha); over = pm === pa ? 'draw' : (pm < pa ? 'me' : 'ai'); draw(); if (over === 'me') localWin('dom'); return; }
+        next(who === 'me' ? 'ai' : 'me');
+    }
+    function next(t) { turn = t; msg = t === 'me' ? '👉 Tu turno' : '🤖 Turno de la IA…'; draw(); if (t === 'ai') later(aiTurn, 800); }
+    function aiTurn() {
+        if (over) return;
+        const mv = domAi(ha, board, lv.get());
+        if (mv) { place('ai', mv.id, mv.side); return; }
+        if (pile.length) { ha.push(pile.shift()); draw(); later(aiTurn, 600); return; }
+        pass('ai');
+    }
+    start();
+}
+function localChain(body, laterRaw) {
+    let gen = 0;
+    const later = (fn, ms) => { const g = gen; laterRaw(() => { if (g === gen) fn(); }, ms); };
+    const lv = levelSelect(() => start());
+    let words, over, msg;
+    function start() { gen++; words = []; over = ''; msg = '👉 Empiezas tú: di cualquier palabra'; draw(); }
+    function draw() {
+        body.innerHTML = ''; body.appendChild(lv.row);
+        body.appendChild(mkEl('div', 'game-players', 'Di una palabra que empiece por la última letra de la anterior'));
+        const list = mkEl('div', 'chain-list'); words.slice(-8).forEach(w => list.appendChild(mkEl('span', 'chain-word', w)));
+        body.appendChild(list);
+        if (!over) {
+            body.appendChild(mkEl('div', 'chain-need', words.length ? 'Tiene que empezar por: ' + words[words.length - 1].slice(-1) : 'Cualquier letra'));
+            const row = mkEl('div', 'guess-input-row');
+            const inp = mkEl('input', 'draw-guess-input'); inp.type = 'text'; inp.maxLength = 20; inp.placeholder = 'Tu palabra'; inp.autocomplete = 'off';
+            const go = mkEl('button', 'guess-go', 'Enviar'); go.type = 'button';
+            const send = () => { if (inp.value.trim()) submit(inp.value); };
+            go.addEventListener('click', send);
+            inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); send(); } });
+            row.appendChild(inp); row.appendChild(go); body.appendChild(row);
+            const giveUp = mkEl('button', 'game-back', '🏳️ Me rindo'); giveUp.type = 'button';
+            giveUp.addEventListener('click', () => { over = 'ai'; draw(); });
+            body.appendChild(giveUp);
+        }
+        body.appendChild(mkEl('div', 'game-status', over === 'me' ? '🎉 ¡Ganaste! A la IA no se le ocurre nada' : over === 'ai' ? '😅 Ganó la IA' : msg));
+        if (over) body.appendChild(playAgainBtn(start));
+    }
+    function submit(raw) {
+        if (over) return;
+        const chk = chainCheck(words, raw);
+        if (!chk.ok) { showToast(chk.msg, 2200); return; }
+        words.push(chk.word); msg = '🤖 Pensando…'; draw();
+        later(() => {
+            const w = chainAiWord(words, lv.get());
+            if (!w) { over = 'me'; draw(); localWin('chain'); return; }
+            words.push(w); msg = '👉 Tu turno'; draw();
+        }, 700);
+    }
+    start();
+}
+function localPn(body, laterRaw) {
+    let score, pick, round, last;
+    function start() { score = { me: 0, ai: 0 }; pick = ''; last = null; draw(); }
+    function draw() {
+        body.innerHTML = '';
+        body.appendChild(mkEl('div', 'game-players', 'Tú ' + score.me + '  ·  IA ' + score.ai + '  (gana quien llegue a 3)'));
+        if (score.me >= 3 || score.ai >= 3) {
+            body.appendChild(mkEl('div', 'game-status', score.me >= 3 ? '🎉 ¡Ganaste la partida!' : '😅 Ganó la IA'));
+            body.appendChild(playAgainBtn(start)); return;
+        }
+        if (!pick) {
+            body.appendChild(mkEl('div', 'game-mode-note', '¿Qué eliges?'));
+            const row = mkEl('div', 'pn-row');
+            [['par', '✌️ Pares'], ['non', '☝️ Nones']].forEach(([k, t]) => { const b = mkEl('button', 'pn-btn pn-pick', t); b.type = 'button'; b.dataset.pick = k; b.addEventListener('click', () => { pick = k; draw(); }); row.appendChild(b); });
+            body.appendChild(row); return;
+        }
+        body.appendChild(mkEl('div', 'game-mode-note', 'Tú: ' + (pick === 'par' ? 'Pares' : 'Nones') + ' · IA: ' + (pick === 'par' ? 'Nones' : 'Pares') + '. ¿Cuántos dedos sacas?'));
+        const row = mkEl('div', 'pn-row');
+        for (let n = 0; n <= 5; n++) { const b = mkEl('button', 'pn-btn', ['✊', '☝️', '✌️', '🤟', '🖖', '🖐️'][n] + ' ' + n); b.type = 'button'; b.dataset.n = String(n); b.addEventListener('click', () => play(n)); row.appendChild(b); }
+        body.appendChild(row);
+        if (last) body.appendChild(mkEl('div', 'pn-result', last));
+    }
+    function play(n) {
+        const ai = ranInt(6), r = pnResult(n, ai, pick);
+        last = 'Tú ' + n + ' + IA ' + ai + ' = ' + r.sum + ' → ' + (r.par ? 'PARES' : 'NONES') + (r.aWins ? '  ✅ punto para ti' : '  ❌ punto para la IA');
+        if (r.aWins) score.me++; else score.ai++;
+        if (score.me >= 3) localWin('pn');
+        draw();
+    }
+    start();
+}
+function localCoin(body) {
+    const hist = []; let cur = null;
+    function draw() {
+        body.innerHTML = '';
+        const row = mkEl('div', 'pn-row');
+        [['coin', '🪙 Cara o cruz'], ['d1', '🎲 Un dado'], ['d2', '🎲🎲 Dos dados']].forEach(([k, t]) => {
+            const b = mkEl('button', 'pn-btn coin-roll', t); b.type = 'button'; b.dataset.mode = k;
+            b.addEventListener('click', () => { const res = coinRoll(k); cur = { mode: k, res: res }; hist.unshift(coinFace(k, res).text); if (hist.length > 8) hist.pop(); draw(); });
+            row.appendChild(b);
+        });
+        body.appendChild(row);
+        if (cur) { const box = mkEl('div', 'coin-box'); coinUi(box, cur.mode, cur.res, true); body.appendChild(box); }
+        else body.appendChild(mkEl('div', 'game-mode-note', 'Elige qué quieres lanzar.'));
+        if (hist.length) body.appendChild(mkEl('div', 'local-note', 'Últimos: ' + hist.join(' · ')));
+    }
+    draw();
+}
+function localQq(body, laterRaw) {
+    let gen = 0;
+    const later = (fn, ms) => { const g = gen; laterRaw(() => { if (g === gen) fn(); }, ms); };
+    const lv = levelSelect(() => start());
+    let mySecret, aiSecret, log, aiLog, crossed, ui, over, msg, myTurn;
+    function start() { gen++; mySecret = -1; aiSecret = ranInt(QQ_CHARS.length); log = []; aiLog = []; crossed = new Set(); ui = { mode: 'ask', pending: -1 }; over = ''; myTurn = true; msg = ''; draw(); }
+    function draw() {
+        body.innerHTML = ''; body.appendChild(lv.row);
+        qqView(body, {
+            phase: mySecret < 0 ? 'pick' : 'play', mySecret: mySecret, ui: ui, crossed: crossed, log: log.map(e => ({ who: e.who, q: e.q, r: e.r })),
+            canPick: mySecret < 0, canAct: myTurn && !over, interactive: !over,
+            onPick: (i) => { mySecret = i; msg = '👉 Tu turno: pregunta o adivina'; draw(); },
+            onAsk: (qi) => { if (!myTurn || over) return; log.push({ who: 'me', q: qi, r: qqAnswer(aiSecret, qi) }); myTurn = false; msg = '🤖 Turno de la IA…'; draw(); later(aiTurn, 800); },
+            onGuess: (ci) => { if (!myTurn || over) return; over = ci === aiSecret ? 'me' : 'ai'; draw(); if (over === 'me') localWin('qq'); },
+            onCross: () => { }, rerender: draw
+        });
+        body.appendChild(mkEl('div', 'game-status', over === 'me' ? '🎉 ¡Era ' + QQ_CHARS[aiSecret].e + ' ' + QQ_CHARS[aiSecret].n + '! ¡Ganaste!' : (over === 'ai' ? '😅 ' + (aiLog.guess ? 'La IA ha adivinado tu personaje' : 'Fallaste: era ' + QQ_CHARS[aiSecret].e + ' ' + QQ_CHARS[aiSecret].n) : (mySecret < 0 ? '👉 Elige tu personaje secreto' : msg))));
+        if (over) body.appendChild(playAgainBtn(start));
+    }
+    function aiTurn() {
+        if (over) return;
+        const cands = qqCandidates(aiLog.map(e => ({ q: e.q, r: e.r })));
+        const lvl = lv.get();
+        if (cands.length <= 1 || (lvl === 'easy' && aiLog.length >= 6 && Math.random() < 0.5)) {
+            const guess = cands.length ? cands[0] : ranInt(QQ_CHARS.length);
+            if (guess === mySecret) { aiLog.guess = true; over = 'ai'; } else { over = 'me'; }
+            draw(); if (over === 'me') localWin('qq'); return;
+        }
+        let qi = lvl === 'easy' ? pickOne(QQ_Q.map((q, i) => i).filter(i => !aiLog.some(e => e.q === i))) : qqAiQuestion(cands, aiLog.map(e => e.q));
+        if (qi === undefined || qi < 0) qi = ranInt(QQ_Q.length);
+        const r = qqAnswer(mySecret, qi);
+        aiLog.push({ q: qi, r: r }); log.push({ who: 'opp', q: qi, r: r });
+        myTurn = true; msg = '👉 Tu turno'; draw();
+    }
+    start();
+}
+function localTod(body) {
+    let card = null, assign = [-1, -1, -1, -1], count = 0;
+    function draw() {
+        body.innerHTML = '';
+        body.appendChild(mkEl('div', 'game-players', 'Cartas: ' + count + ' · ¡Practica solo o con tus amigos delante!'));
+        if (!card) {
+            const row = mkEl('div', 'tod-choices');
+            [['v', '🔍 Verdad'], ['r', '💪 Reto'], ['m', '💘 Mata, salva, besa o casa']].forEach(([t, l]) => {
+                const b = mkEl('button', 'game-choice tod-choice', l); b.type = 'button'; b.dataset.t = t;
+                b.addEventListener('click', () => { card = todNewCard(t); assign = [-1, -1, -1, -1]; draw(); });
+                row.appendChild(b);
+            });
+            body.appendChild(row); return;
+        }
+        todCardUi(body, card, true, assign, (k, ai) => { assign[k] = assign[k] === ai ? -1 : ai; if (assign.every(x => x >= 0) && new Set(assign).size === 4) card.pick = assign.join(''); draw(); }, draw);
+        if (card.t !== 'm' || card.pick) {
+            const next = mkEl('button', 'btn-login tod-next', '➡️ Otra carta'); next.type = 'button';
+            next.addEventListener('click', () => { card = null; count++; draw(); });
+            body.appendChild(next);
+        }
+    }
+    draw();
+}
+function localMole(body, laterRaw) {
+    let gen = 0;
+    const later = (fn, ms) => { const g = gen; laterRaw(() => { if (g === gen) fn(); }, ms); };
+    const lv = levelSelect(() => start());
+    const DUR = 30, GOAL = { easy: 15, normal: 20, hard: 25 };
+    let score, time, active, running, ended;
+    const bestKey = () => 'chatsek-mole-best-' + lv.get();
+    const best = () => { try { return Number(localStorage.getItem(bestKey())) || 0; } catch (e) { return 0; } };
+    function start() { gen++; score = 0; time = DUR; active = -1; running = false; ended = false; draw(); }
+    function hideMs() { return { easy: 1100, normal: 800, hard: 560 }[lv.get()]; }
+    function begin() { running = true; draw(); later(tick, 1000); spawn(); }
+    function tick() { if (!running) return; time--; if (time <= 0) { finish(); return; } draw(); later(tick, 1000); }
+    function spawn() {
+        if (!running) return;
+        let h; do { h = ranInt(9); } while (h === active);
+        active = h; draw();
+        const mine = h; later(() => { if (running && active === mine) { active = -1; draw(); later(spawn, 150 + ranInt(250)); } }, hideMs());
+    }
+    function finish() {
+        running = false; ended = true; active = -1;
+        const rec = best(); let newRec = false;
+        if (score > rec) { newRec = true; try { localStorage.setItem(bestKey(), String(score)); } catch (e) { } }
+        draw();
+        body.appendChild(mkEl('div', 'game-status', (newRec ? '🏆 ¡Nuevo récord! ' : '') + '¡Tiempo! Has dado a ' + score + ' topos'));
+        if (score >= GOAL[lv.get()]) { body.appendChild(mkEl('div', 'game-mode-note', '🎉 ¡Has superado el objetivo (' + GOAL[lv.get()] + ')!')); localWin('mole'); }
+        body.appendChild(playAgainBtn(start));
+    }
+    function hit(i) { if (!running || i !== active) return; score++; active = -1; draw(); later(spawn, 120 + ranInt(200)); }
+    function draw() {
+        body.innerHTML = ''; body.appendChild(lv.row);
+        body.appendChild(mkEl('div', 'game-players', '⏱ ' + time + ' s  ·  🐹 ' + score + '  ·  🏆 Récord: ' + best() + '  ·  Objetivo: ' + GOAL[lv.get()]));
+        const grid = mkEl('div', 'mole-grid');
+        for (let i = 0; i < 9; i++) {
+            const b = mkEl('button', 'mole-hole' + (i === active ? ' up' : ''), i === active ? '🐹' : '🕳️'); b.type = 'button'; b.dataset.i = String(i);
+            b.addEventListener('pointerdown', (e) => { e.preventDefault(); hit(i); });
+            b.addEventListener('click', (e) => { e.preventDefault(); });
+            grid.appendChild(b);
+        }
+        body.appendChild(grid);
+        if (!running && !ended) { const go = mkEl('button', 'btn-login local-again mole-go', '▶️ ¡Empezar!'); go.type = 'button'; go.addEventListener('click', begin); body.appendChild(go); }
+    }
+    start();
+}
+
+// ───── Sudoku ─────
+function sdkSolve(grid, limit, randomize) {
+    const rows = new Array(9).fill(0), cols = new Array(9).fill(0), boxes = new Array(9).fill(0), g = grid.slice();
+    const bx = (i) => Math.floor(Math.floor(i / 9) / 3) * 3 + Math.floor((i % 9) / 3);
+    for (let i = 0; i < 81; i++) if (g[i]) { const b = 1 << g[i]; rows[Math.floor(i / 9)] |= b; cols[i % 9] |= b; boxes[bx(i)] |= b; }
+    let count = 0, solution = null;
+    function rec() {
+        let best = -1, bestMask = 0, bestN = 10;
+        for (let i = 0; i < 81; i++) {
+            if (g[i]) continue;
+            const mask = ~(rows[Math.floor(i / 9)] | cols[i % 9] | boxes[bx(i)]) & 0x3FE;
+            let n = 0, mm = mask; while (mm) { n++; mm &= mm - 1; }
+            if (n < bestN) { bestN = n; best = i; bestMask = mask; if (n <= 1) break; }
+        }
+        if (best === -1) { count++; if (!solution) solution = g.slice(); return count >= limit; }
+        if (bestN === 0) return false;
+        let vals = []; for (let v = 1; v <= 9; v++) if (bestMask & (1 << v)) vals.push(v);
+        if (randomize) vals = shuffled(vals);
+        const r = Math.floor(best / 9), c = best % 9, b = bx(best);
+        for (const v of vals) {
+            const bit = 1 << v; g[best] = v; rows[r] |= bit; cols[c] |= bit; boxes[b] |= bit;
+            if (rec()) return true;
+            g[best] = 0; rows[r] &= ~bit; cols[c] &= ~bit; boxes[b] &= ~bit;
+        }
+        return false;
+    }
+    rec();
+    return { count: count, solution: solution };
+}
+function sdkGen(clues) {
+    const full = sdkSolve(new Array(81).fill(0), 1, true).solution;
+    const puzzle = full.slice(); const order = shuffled(Array.from({ length: 81 }, (_, i) => i));
+    let removed = 0; const target = 81 - clues;
+    for (const i of order) {
+        if (removed >= target) break;
+        const keep = puzzle[i]; puzzle[i] = 0;
+        if (sdkSolve(puzzle, 2, false).count !== 1) puzzle[i] = keep; else removed++;
+    }
+    return { puzzle: puzzle, solution: full };
+}
+document.addEventListener('keydown', (e) => {
+    if (!sdkKey || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
+    sdkKey(e);
+});
+function localSdk(body, laterRaw) {
+    let gen = 0;
+    const later = (fn, ms) => { const g = gen; laterRaw(() => { if (g === gen) fn(); }, ms); };
+    const lv = levelSelect(() => start());
+    const CLUES = { easy: 40, normal: 32, hard: 27 };
+    let puz, sol, cur, sel, hints, secs, done, timerEl;
+    const bestKey = () => 'chatsek-sdk-best-' + lv.get();
+    function fmt(s) { return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); }
+    function start() {
+        gen++;
+        const p = sdkGen(CLUES[lv.get()]); puz = p.puzzle; sol = p.solution; cur = puz.slice(); sel = -1; hints = 0; secs = 0; done = false;
+        draw(); later(tick, 1000);
+    }
+    function tick() { if (done) return; secs++; if (timerEl) timerEl.textContent = '⏱ ' + fmt(secs); later(tick, 1000); }
+    function setVal(v) {
+        if (done || sel < 0 || puz[sel]) return;
+        cur[sel] = v; draw();
+        if (cur.every((x, i) => x === sol[i])) finish();
+    }
+    function finish() {
+        done = true; draw();
+        let rec = 0; try { rec = Number(localStorage.getItem(bestKey())) || 0; } catch (e) { }
+        const newRec = !rec || secs < rec; if (newRec) { try { localStorage.setItem(bestKey(), String(secs)); } catch (e) { } }
+        body.appendChild(mkEl('div', 'game-status', (newRec ? '🏆 ¡Récord! ' : '🎉 ') + '¡Sudoku completado en ' + fmt(secs) + '!'));
+        body.appendChild(playAgainBtn(start)); localWin('sdk');
+    }
+    function draw() {
+        body.innerHTML = ''; body.appendChild(lv.row);
+        const info = mkEl('div', 'game-players'); timerEl = mkEl('span', 'sdk-timer', '⏱ ' + fmt(secs)); info.appendChild(timerEl);
+        let rec = 0; try { rec = Number(localStorage.getItem(bestKey())) || 0; } catch (e) { }
+        info.appendChild(document.createTextNode('  ·  Pistas: ' + hints + '/3' + (rec ? '  ·  🏆 ' + fmt(rec) : ''))); body.appendChild(info);
+        const grid = mkEl('div', 'sdk-grid');
+        const sv = sel >= 0 ? cur[sel] : 0;
+        for (let i = 0; i < 81; i++) {
+            const r = Math.floor(i / 9), c = i % 9, v = cur[i];
+            let cls = 'sdk-cell';
+            if (puz[i]) cls += ' given';
+            if (i === sel) cls += ' sel';
+            else if (sel >= 0 && (Math.floor(sel / 9) === r || sel % 9 === c || (Math.floor(Math.floor(sel / 9) / 3) === Math.floor(r / 3) && Math.floor((sel % 9) / 3) === Math.floor(c / 3)))) cls += ' peer';
+            if (v && sv && v === sv && i !== sel) cls += ' same';
+            if (v && !puz[i] && v !== sol[i]) cls += ' wrong';
+            if (c === 2 || c === 5) cls += ' br'; if (r === 2 || r === 5) cls += ' bb';
+            const b = mkEl('button', cls, v ? String(v) : ''); b.type = 'button'; b.dataset.i = String(i);
+            b.addEventListener('click', () => { sel = i; draw(); });
+            grid.appendChild(b);
+        }
+        body.appendChild(grid);
+        if (!done) {
+            const pad = mkEl('div', 'sdk-pad');
+            for (let n = 1; n <= 9; n++) { const b = mkEl('button', 'sdk-num', String(n)); b.type = 'button'; b.dataset.n = String(n); b.addEventListener('click', () => setVal(n)); pad.appendChild(b); }
+            const er = mkEl('button', 'sdk-num sdk-erase', '⌫'); er.type = 'button'; er.addEventListener('click', () => setVal(0)); pad.appendChild(er);
+            body.appendChild(pad);
+            const hint = mkEl('button', 'game-rematch sdk-hint', '💡 Pista (' + (3 - hints) + ' restantes)'); hint.type = 'button';
+            hint.addEventListener('click', () => { if (hints >= 3 || sel < 0 || puz[sel] || cur[sel] === sol[sel]) { showToast(hints >= 3 ? 'Ya has usado las 3 pistas.' : 'Toca primero una casilla vacía o equivocada.', 2000); return; } hints++; setVal(sol[sel]); });
+            body.appendChild(hint);
+        }
+    }
+    sdkKey = (e) => {
+        if (done) return;
+        if (e.key >= '1' && e.key <= '9') { e.preventDefault(); setVal(Number(e.key)); }
+        else if (e.key === 'Backspace' || e.key === 'Delete' || e.key === '0') { e.preventDefault(); setVal(0); }
+        else if (e.key.indexOf('Arrow') === 0) {
+            e.preventDefault(); if (sel < 0) sel = 0;
+            else { const r = Math.floor(sel / 9), c = sel % 9; const nr = Math.max(0, Math.min(8, r + (e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0))), nc = Math.max(0, Math.min(8, c + (e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0))); sel = nr * 9 + nc; }
+            draw();
+        }
+    };
+    start();
 }
