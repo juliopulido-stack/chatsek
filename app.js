@@ -20,7 +20,7 @@ try {
             new firebase.appCheck.ReCaptchaV3Provider('6LdyqYMsAAAAAPjGQD-PSjuIjarpCBXO-E-sw9sW'),
             true
         );
-        console.log("ChatSEK v3.4.27 - App Check activado.");
+        console.log("ChatSEK v3.4.28 - App Check activado.");
     }
 } catch (e) {
     console.error("App Check error:", e.message);
@@ -6166,7 +6166,7 @@ function openLocalGame(kind) {
     const timers = [];
     localGameCleanup = () => { timers.forEach(clearTimeout); sdkKey = null; };
     const later = (fn, ms) => { const t = setTimeout(fn, ms); timers.push(t); };
-    const runners = { ttt: localTtt, c4: localC4, rps: localRps, hang: localHang, guess: localGuess, quiz: localQuiz, mem: localMem, ws: localWs, wyr: localDuo('wyr'), snt: localDuo('snt'), fleet: localFleet, chk: localChk, dom: localDom, chain: localChain, pn: localPn, coin: localCoin, qq: localQq, tod: localTod, mole: localMole, sdk: localSdk };
+    const runners = { ttt: localTtt, c4: localC4, rps: localRps, hang: localHang, guess: localGuess, quiz: localQuiz, mem: localMem, ws: localWs, wyr: localDuo('wyr'), snt: localDuo('snt'), fleet: localFleet, chk: localChk, chess: localChess, dom: localDom, escoba: localEscoba, chain: localChain, pn: localPn, coin: localCoin, qq: localQq, tod: localTod, mole: localMole, sdk: localSdk };
     recordPlayed(kind);
     (runners[kind] || localTtt)(body, later);
 }
@@ -7281,7 +7281,9 @@ function localDuo(kind) {
 GAME_LIST.push(
     { kind: 'fleet', icon: '🚢', name: 'Hundir la flota' },
     { kind: 'chk', icon: '⚫', name: 'Damas' },
+    { kind: 'chess', icon: '♔', name: 'Ajedrez' },
     { kind: 'dom', icon: '🎴', name: 'Dominó' },
+    { kind: 'escoba', icon: '🧹', name: 'La Escoba' },
     { kind: 'chain', icon: '🔗', name: 'Conecta palabras' },
     { kind: 'pn', icon: '✌️', name: 'Pares o nones' },
     { kind: 'coin', icon: '🪙', name: 'Cara o cruz y dados', solo: true },
@@ -7290,7 +7292,7 @@ GAME_LIST.push(
     { kind: 'mole', icon: '🐹', name: 'Tapa topos', solo: true, soloOnly: true },
     { kind: 'sdk', icon: '🔢', name: 'Sudoku', solo: true, soloOnly: true }
 );
-const G427_KINDS = ['fleet', 'chk', 'dom', 'chain', 'pn', 'coin', 'qq', 'tod'];
+const G427_KINDS = ['fleet', 'chk', 'chess', 'dom', 'escoba', 'chain', 'pn', 'coin', 'qq', 'tod'];
 const SETUP427 = ['coin', 'pn'];
 G427_KINDS.forEach(k => GAME_NEW_KINDS.push(k));
 let sdkKey = null;
@@ -7389,7 +7391,8 @@ function ckMoves(board, side) {
             if (board[r1 * 8 + c1] === '-') steps.push({ from: i, to: r1 * 8 + c1, caps: [] });
         });
     }
-    return jumps.length ? jumps : steps;
+    // Captura opcional (no obliga a comer)
+    return jumps.concat(steps);
 }
 function ckApply(board, mv) {
     const arr = board.split(''); let p = arr[mv.from];
@@ -7874,6 +7877,8 @@ function makeGame427(kind, opts, me, other) {
     opts = opts || {};
     if (kind === 'fleet') return { text: '🎮 Hundir la flota', game: { kind: 'fleet', a: me, b: other, fa: flNewFleet(), fb: flNewFleet(), sa: emptyStr(64), sb: emptyStr(64), turn: me, status: 'playing', winner: '' } };
     if (kind === 'chk') return { text: '🎮 Damas', game: { kind: 'chk', a: me, b: other, board: ckInit(), turn: me, status: 'playing', winner: '' } };
+    if (kind === 'chess') return { text: '♔ Ajedrez', game: { kind: 'chess', w: me, b: other, board: chInitBoard(), turn: me, castle: 'KQkq', ep: -1, lastMove: '', status: 'playing', winner: '', reason: '' } };
+    if (kind === 'escoba') { const d = esDeck(); return { text: '🧹 La Escoba (baraja española)', game: { kind: 'escoba', a: me, b: other, deck: esStr(d.slice(10)), table: esStr(d.slice(6, 10)), hands: { [me]: esStr(d.slice(0, 3)), [other]: esStr(d.slice(3, 6)) }, caps: { [me]: '', [other]: '' }, esc: { [me]: 0, [other]: 0 }, lastCap: '', turn: other, status: 'playing', winner: '', reason: '' } }; }
     if (kind === 'dom') { const d = domDeal(me, other); return { text: '🎮 Dominó', game: { kind: 'dom', a: me, b: other, ha: d.ha, hb: d.hb, pile: d.pile, board: [], turn: d.starter, passes: 0, status: 'playing', winner: '' } }; }
     if (kind === 'chain') return { text: '🎮 Conecta palabras', game: { kind: 'chain', a: me, b: other, words: [], turn: me, status: 'playing', loser: '' } };
     if (kind === 'pn') return { text: '🎮 Pares o nones', game: { kind: 'pn', a: me, b: other, pickA: opts.pick === 'non' ? 'non' : 'par', fingers: {}, status: 'playing', winner: '' } };
@@ -7887,6 +7892,7 @@ function gameRematch427(msg) {
     let ng = null;
     if (g.kind === 'coin') ng = makeGame427('coin', { mode: g.mode }, me, me === g.by ? '' : g.by);
     else if (g.kind === 'pn') ng = makeGame427('pn', { pick: g.pickA === 'par' ? 'non' : 'par' }, g.b, g.a);
+    else if (g.kind === 'chess') ng = makeGame427('chess', {}, g.b, g.w);
     else ng = makeGame427(g.kind, {}, g.b, g.a);
     if (ng) return sendMessage(ng.text, 'game', false, { game: ng.game });
 }
@@ -7927,12 +7933,14 @@ function buildGameBox427(box, msg) {
             if (targets.indexOf(i) !== -1) { const from = ui.sel; ui.sel = -1; playChk(msg.id, from, i); return; }
             ui.sel = moves.some(m => m.from === i) ? i : -1; rerender();
         });
-        let st = g.status === 'playing' ? (myTurn ? (moves.some(m => m.caps.length) ? '👉 Tu turno (¡hay que comer!)' : '👉 Tu turno') : '⏳ Turno de ' + nameOfUid(g.turn)) : (g.winner === me ? '🎉 ¡Ganaste!' : '😅 Ganó ' + nameOfUid(g.winner));
+        let st = g.status === 'playing' ? (myTurn ? '👉 Tu turno' : '⏳ Turno de ' + nameOfUid(g.turn)) : (g.winner === me ? '🎉 ¡Ganaste!' : '😅 Ganó ' + nameOfUid(g.winner));
         box.appendChild(mkEl('div', 'game-status', st));
         trackGameResult(msg, g.status === 'playing' ? 'playing' : 'finished', g.status === 'playing' ? '' : g.winner);
         if (g.status !== 'playing') box.appendChild(rematchBtn(msg));
         return;
     }
+    if (g.kind === 'chess') { chBuildChatBox(box, msg); return; }
+    if (g.kind === 'escoba') { esBuildChatBox(box, msg); return; }
     if (g.kind === 'dom') {
         const my = me === g.a ? 'a' : 'b', op = my === 'a' ? 'b' : 'a';
         const ui = ui427[key] = ui427[key] || { sel: null };
@@ -8133,7 +8141,7 @@ function localChk(body, laterRaw) {
             if (targets.indexOf(i) !== -1) { const mv = moves.find(m => m.from === sel && m.to === i); sel = -1; board = ckApply(board, mv); afterMove('r'); return; }
             sel = moves.some(m => m.from === i) ? i : -1; draw();
         });
-        body.appendChild(mkEl('div', 'game-status', over === 'me' ? '🎉 ¡Ganaste!' : (over === 'ai' ? '😅 Ganó la IA' : (turn === 'r' && moves.some(m => m.caps.length) ? '👉 Tu turno (¡hay que comer!)' : msg))));
+        body.appendChild(mkEl('div', 'game-status', over === 'me' ? '🎉 ¡Ganaste!' : (over === 'ai' ? '😅 Ganó la IA' : msg)));
         if (over) body.appendChild(playAgainBtn(start));
     }
     function afterMove(who) {
