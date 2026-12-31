@@ -1,4 +1,4 @@
-﻿rules_version = '2';
+rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -29,6 +29,8 @@ service cloud.firestore {
     //   - strikes: int (optional, 0..100)
     //   - banUntil: timestamp | 'permanent' | null (optional)
     //   - disabled: bool (optional)
+    //   - stats: map (optional, <= 10 keys) - Game stats & badges
+    //   - starred: map (optional, <= 200 entries) - Starred messages
     //   - (legacy cleanup only: email/password may exist on legacy docs until deleted on login; never writable/creatable)
     //
     // Collection: deletedUsers
@@ -73,7 +75,7 @@ service cloud.firestore {
     //   - reactions: map<string, string> (optional, <= 105 entries, key == auth.uid)
     //   - poll: map { question: string, options: list<string> (2..4) } (optional)
     //   - votes: map<string, int> (optional, <= 105 entries, key == auth.uid, 0..3)
-    //   - game: map (optional, kind in ['ttt','rps','c4','hang','guess','quiz','battleship','checkers','domino','wordchain','evenodds','coindice','guesswho','todpozo','chess','escoba'], immutable kind)
+    //   - game: map (optional, kind in ['ttt','rps','c4','hang','guess','quiz','battleship','checkers','domino','wordchain','evenodds','coindice','guesswho','todpozo','chess','escoba','draw','mem','ws','wyr','snt','fleet','chk','dom','chain','pn','coin','qq','tod'], immutable kind)
     //
     // Collections: audios, images
     // Document ID: {audioId} / {imageId} (auto-ID)
@@ -257,11 +259,13 @@ service cloud.firestore {
              (!('photoURL' in data) || isValidSafeAvatar(data.photoURL)) &&
              (!('birthday' in data) || (data.birthday is string && (data.birthday == '' || data.birthday.matches('^(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$')))) &&
              (!('typingTo' in data) || data.typingTo == null || (data.typingTo is string && data.typingTo.size() <= 128)) &&
-             (!('typingAt' in data) || data.typingAt == null || data.typingAt is number);
+             (!('typingAt' in data) || data.typingAt == null || data.typingAt is number) &&
+             (!('stats' in data) || (data.stats is map && data.stats.size() <= 10)) &&
+             (!('starred' in data) || (data.starred is map && data.starred.size() <= 200));
     }
 
     function isValidUserCreate(data, userId) {
-      return hasOnlyAllowedFields(['uid', 'emailHash', 'name', 'alias', 'role', 'status', 'phoneNumber', 'lastSeen', 'pinnedChats', 'photoURL', 'birthday', 'typingTo', 'typingAt', 'strikes', 'banUntil', 'disabled']) &&
+      return hasOnlyAllowedFields(['uid', 'emailHash', 'name', 'alias', 'role', 'status', 'phoneNumber', 'lastSeen', 'pinnedChats', 'photoURL', 'birthday', 'typingTo', 'typingAt', 'strikes', 'banUntil', 'disabled', 'stats', 'starred']) &&
              hasRequiredFields(['uid', 'name', 'role', 'status']) &&
              data.uid is string && data.uid == userId && data.uid.size() > 0 && data.uid.size() <= 128 &&
              isValidUserFields(data);
@@ -269,7 +273,7 @@ service cloud.firestore {
 
     function isValidUserUpdate(newData, oldData, userId) {
       // Allow deleting legacy email/password fields during cleanup, but forbid adding/modifying them
-      return hasOnlyAllowedFields(['uid', 'emailHash', 'name', 'alias', 'role', 'status', 'phoneNumber', 'lastSeen', 'pinnedChats', 'photoURL', 'birthday', 'typingTo', 'typingAt', 'strikes', 'banUntil', 'disabled', 'email', 'password']) &&
+      return hasOnlyAllowedFields(['uid', 'emailHash', 'name', 'alias', 'role', 'status', 'phoneNumber', 'lastSeen', 'pinnedChats', 'photoURL', 'birthday', 'typingTo', 'typingAt', 'strikes', 'banUntil', 'disabled', 'stats', 'starred', 'email', 'password']) &&
              hasRequiredFields(['name', 'role']) &&
              (!('email' in newData) || ('email' in oldData && newData.email == oldData.email)) &&
              (!('password' in newData) || ('password' in oldData && newData.password == oldData.password)) &&
@@ -344,7 +348,12 @@ service cloud.firestore {
     function isValidGameMap(g) {
       return g is map &&
              'kind' in g &&
-             g.kind in ['ttt', 'rps', 'c4', 'hang', 'guess', 'quiz', 'battleship', 'checkers', 'domino', 'wordchain', 'evenodds', 'coindice', 'guesswho', 'todpozo', 'chess', 'escoba'] &&
+             g.kind in [
+               'ttt', 'rps', 'c4', 'hang', 'guess', 'quiz', 'battleship', 'checkers',
+               'domino', 'wordchain', 'evenodds', 'coindice', 'guesswho', 'todpozo',
+               'chess', 'escoba',
+               'draw', 'mem', 'ws', 'wyr', 'snt', 'fleet', 'chk', 'dom', 'chain', 'pn', 'coin', 'qq', 'tod'
+             ] &&
              g.keys().hasOnly([
                'kind', 'board', 'word', 'letters', 'cat', 'status', 'winner', 'turn',
                'x', 'o', 'r', 'y', 'a', 'b', 'w', 'setter', 'guesser', 'secret', 'guesses',
@@ -354,14 +363,17 @@ service cloud.firestore {
                'boards', 'shots', 'ready', 'secrets', 'elim', 'words', 'history',
                'names', 'reply',
                'castle', 'ep', 'lastMove',
-               'deck', 'table', 'caps', 'esc', 'lastCap'
+               'deck', 'table', 'caps', 'esc', 'lastCap',
+               'strokes', 'matched', 'open', 'seed', 'claims',
+               'fa', 'fb', 'sa', 'sb', 'ha', 'hb', 'pile',
+               'loser', 'pickA', 'fingers', 'res', 'by', 'sec', 'log', 'card', 'done'
              ]) &&
-             g.keys().size() <= 14 &&
-             (!('board' in g) || (g.board is string && g.board.size() <= 64)) &&
+             g.keys().size() <= 16 &&
+             (!('board' in g) || (g.board is string && g.board.size() <= 64) || (g.board is list && g.board.size() <= 32)) &&
              (!('word' in g) || (g.word is string && g.word.size() <= 30)) &&
              (!('letters' in g) || (g.letters is string && g.letters.size() <= 30)) &&
              (!('cat' in g) || (g.cat is string && g.cat.size() <= 30)) &&
-             (!('status' in g) || g.status in ['setup', 'playing', 'won', 'lost', 'draw']) &&
+             (!('status' in g) || g.status in ['setup', 'pick', 'playing', 'won', 'lost', 'draw', 'over', 'done']) &&
              (!('winner' in g) || (g.winner is string && g.winner.size() <= 128)) &&
              (!('turn' in g) || (g.turn is string && g.turn.size() <= 128)) &&
              (!('x' in g) || (g.x is string && g.x.size() <= 128)) &&
@@ -404,11 +416,32 @@ service cloud.firestore {
              (!('castle' in g) || (g.castle is string && g.castle.size() <= 8)) &&
              (!('ep' in g) || (g.ep is int && g.ep >= -1 && g.ep <= 63)) &&
              (!('lastMove' in g) || (g.lastMove is string && g.lastMove.size() <= 16)) &&
-             (!('deck' in g) || (g.deck is string && g.deck.size() <= 160)) &&
+             (!('deck' in g) || (g.deck is string && g.deck.size() <= 160) || (g.deck is list && g.deck.size() <= 32)) &&
              (!('table' in g) || (g.table is string && g.table.size() <= 120)) &&
              (!('caps' in g) || (g.caps is map && g.caps.size() <= 2)) &&
              (!('esc' in g) || (g.esc is map && g.esc.size() <= 2)) &&
-             (!('lastCap' in g) || (g.lastCap is string && g.lastCap.size() <= 128));
+             (!('lastCap' in g) || (g.lastCap is string && g.lastCap.size() <= 128)) &&
+             (!('strokes' in g) || (g.strokes is list && g.strokes.size() <= 200)) &&
+             (!('matched' in g) || (g.matched is string && g.matched.size() <= 32)) &&
+             (!('open' in g) || (g.open is list && g.open.size() <= 4)) &&
+             (!('seed' in g) || (g.seed is int && g.seed >= 1)) &&
+             (!('claims' in g) || (g.claims is map && g.claims.size() <= 10)) &&
+             (!('fa' in g) || (g.fa is string && g.fa.size() <= 64)) &&
+             (!('fb' in g) || (g.fb is string && g.fb.size() <= 64)) &&
+             (!('sa' in g) || (g.sa is string && g.sa.size() <= 64)) &&
+             (!('sb' in g) || (g.sb is string && g.sb.size() <= 64)) &&
+             (!('ha' in g) || (g.ha is list && g.ha.size() <= 28)) &&
+             (!('hb' in g) || (g.hb is list && g.hb.size() <= 28)) &&
+             (!('pile' in g) || (g.pile is list && g.pile.size() <= 28)) &&
+             (!('loser' in g) || (g.loser is string && g.loser.size() <= 128)) &&
+             (!('pickA' in g) || g.pickA in ['par', 'non']) &&
+             (!('fingers' in g) || (g.fingers is map && g.fingers.size() <= 2)) &&
+             (!('res' in g) || (g.res is list && g.res.size() <= 4)) &&
+             (!('by' in g) || (g.by is string && g.by.size() <= 128)) &&
+             (!('sec' in g) || (g.sec is map && g.sec.size() <= 2)) &&
+             (!('log' in g) || (g.log is list && g.log.size() <= 60)) &&
+             (!('card' in g) || g.card == null || (g.card is map && g.card.size() <= 5)) &&
+             (!('done' in g) || (g.done is int && g.done >= 0 && g.done <= 500));
     }
 
     function isOwnMapEntryString(newGame, oldGame, field, maxLen) {
@@ -447,14 +480,16 @@ service cloud.firestore {
 
     function isValidGameUpdate(newGame, oldGame) {
       return newGame.kind == oldGame.kind &&
-             oldGame.kind != 'coindice' &&
+             !(oldGame.kind in ['coindice', 'coin']) &&
              newGame.diff(oldGame).affectedKeys().hasOnly([
                'board', 'turn', 'status', 'winner', 'picks', 'letters', 'guesses', 'ans',
                'boards', 'shots', 'ready', 'mustFrom', 'hands', 'boneyard', 'chain',
                'passes', 'reason', 'words', 'lastQ', 'lastQBy', 'lastA', 'elim',
                'history', 'reply',
                'castle', 'ep', 'lastMove',
-               'deck', 'table', 'caps', 'esc', 'lastCap'
+               'deck', 'table', 'caps', 'esc', 'lastCap',
+               'matched', 'open', 'claims', 'sa', 'sb', 'ha', 'hb', 'pile',
+               'loser', 'fingers', 'sec', 'log', 'card', 'done'
              ]) &&
              (oldGame.kind != 'rps' ||
               ('picks' in newGame &&
@@ -462,7 +497,7 @@ service cloud.firestore {
                newGame.picks.diff(oldGame.get('picks', {})).affectedKeys().hasOnly([request.auth.uid]) &&
                (!(request.auth.uid in newGame.picks) ||
                 newGame.picks[request.auth.uid] in ['r', 'p', 's']))) &&
-             (oldGame.kind != 'quiz' ||
+             (!(oldGame.kind in ['quiz', 'wyr', 'snt']) ||
               ('ans' in newGame &&
                newGame.ans is map &&
                newGame.ans.diff(oldGame.get('ans', {})).affectedKeys().hasOnly([request.auth.uid]) &&
@@ -475,6 +510,23 @@ service cloud.firestore {
                newGame.picks.diff(oldGame.get('picks', {})).affectedKeys().hasOnly([request.auth.uid]) &&
                (!(request.auth.uid in newGame.picks) ||
                 newGame.picks[request.auth.uid] in ['0', '1', '2', '3', '4', '5']))) &&
+             (oldGame.kind != 'pn' ||
+              ('fingers' in newGame &&
+               newGame.fingers is map &&
+               newGame.fingers.diff(oldGame.get('fingers', {})).affectedKeys().hasOnly([request.auth.uid]) &&
+               (!(request.auth.uid in newGame.fingers) ||
+                (newGame.fingers[request.auth.uid] is int &&
+                 newGame.fingers[request.auth.uid] >= 0 &&
+                 newGame.fingers[request.auth.uid] <= 5)))) &&
+             (oldGame.kind != 'qq' ||
+              !newGame.diff(oldGame).affectedKeys().hasAny(['sec']) ||
+              ('sec' in newGame &&
+               newGame.sec is map &&
+               newGame.sec.diff(oldGame.get('sec', {})).affectedKeys().hasOnly([request.auth.uid]) &&
+               (!(request.auth.uid in newGame.sec) ||
+                (newGame.sec[request.auth.uid] is int &&
+                 newGame.sec[request.auth.uid] >= 0 &&
+                 newGame.sec[request.auth.uid] <= 30)))) &&
              (oldGame.kind != 'todpozo' ||
               (isOwnMapEntryString(newGame, oldGame, 'picks', 300) &&
                isOwnMapEntryString(newGame, oldGame, 'reply', 300))) &&
@@ -681,7 +733,7 @@ service cloud.firestore {
                            isAdmin() &&
                            !isSuperAdmin() &&
                            !request.resource.data.diff(resource.data).affectedKeys()
-                             .hasAny(['role', 'disabled', 'banUntil', 'strikes', 'uid'])
+                             .hasAny(['role', 'disabled', 'banUntil', 'strikes', 'uid', 'stats', 'starred'])
                          )
                          ||
                          isSuperAdmin()
